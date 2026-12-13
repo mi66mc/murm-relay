@@ -59,12 +59,12 @@ func TestEndToEndPublishDuplicateFetchQuerySyncAndPoW(t *testing.T) {
 		CreatedAt: 1710000000,
 		Kind:      1,
 		Header: map[string]any{
-			"publication": "artigo-01",
+			"publication": "article-01",
 			"revision":    int64(1),
 			"status":      "published",
-			"topics":      []any{"censura"},
+			"topics":      []any{"censorship"},
 		},
-		Content: "## Relato",
+		Content: "## Report",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -128,7 +128,7 @@ func TestEndToEndPublishDuplicateFetchQuerySyncAndPoW(t *testing.T) {
 	}
 
 	// 6. POST /events/query with header contains filter and view: current.
-	qBody := `{"filters":[{"kinds":[1],"header":[{"path":"/topics","op":"contains","value":"censura"}]}],"limit":10,"view":"current"}`
+	qBody := `{"filters":[{"kinds":[1],"header":[{"path":"/topics","op":"contains","value":"censorship"}]}],"limit":10,"view":"current"}`
 	recQ := httptest.NewRecorder()
 	reqQ := httptest.NewRequest(http.MethodPost, "/events/query", strings.NewReader(qBody))
 	reqQ.Header.Set("Content-Type", "application/json")

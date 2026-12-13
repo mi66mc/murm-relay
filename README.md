@@ -1,65 +1,125 @@
-# murm-relay (Go)
+# murm-relay
 
-A pure-Go, zero-CGO implementation of the hardened [Murm protocol specifications](https://github.com/mi66mc/mips) (`MIP-01` through `MIP-09`, commit `c11b5c1`), designed for censorship resilience, anti-seizure operator hygiene, and cross-language interoperability.
+A pure-Go, zero-CGO relay and stealth entry bridge implementing the [Murm protocol specifications](https://github.com/mi66mc/mips) (`MIP-01` through `MIP-09`, commit `c11b5c1`).
 
-Includes two static binaries:
+Murm is a decentralized, local-first protocol for immutable signed events with no protocol login, accounts, or central identity authority. This repository provides the server-side stack designed for censorship resilience, anti-seizure operator hygiene, and cross-language interoperability.
 
-- **`murm-relay`**: persistent SQLite WAL relay implementing the `publications-test-v1` profile, POST-only HTTP API, live keyset `view: current`, 3-state `publication_states` anti-rollback with orphan tombstone reclamation, stateless HMAC PoW (`header.pow` + `Murm-Pow`), streaming gzip cutoff, and `.onion`-only outbound Tor routing.
-- **`murm-bridge`**: stateless, RAM-only `stealth-https` entry bridge for disposable clearnet domains forwarding over Tor to a `.onion`-only core relay, serving an innocuous decoy site on every unprefixed route/method to defeat active probing.
+## Binaries
 
-## Build and test
+- **`murm-relay`** (`cmd/murm-relay`): Persistent SQLite WAL relay implementing the `publications-test-v1` profile, POST-only HTTP API, live keyset `view: current`, 3-state `publication_states` anti-rollback with orphan tombstone reclamation, stateless HMAC Proof-of-Work (`header.pow` + `Murm-Pow`), streaming gzip cutoff, and `.onion`-only outbound Tor routing.
+- **`murm-bridge`** (`cmd/murm-bridge`): Stateless, RAM-only `stealth-https` entry bridge for disposable clearnet domains. Serves an innocuous decoy site on every unprefixed route or method (zero `urn:murm:problem:*` leakage) and forwards valid `/<secret>/*` requests over Tor SOCKS5 to an `.onion`-only core relay.
+
+## Repository Layout
+
+```text
+cmd/
+  murm-relay/          Relay server binary
+  murm-bridge/         Stateless RAM-only stealth bridge binary
+internal/
+  protocol/            Zero-I/O strict JSON, JCS (UTF-16), Ed25519, PoW, MIP-04, .murm NDJSON
+  config/              JSON config loader and startup safety invariants
+  pow/                 Stateless rotating-secret HMAC PoW challenge issuer/verifier
+  ratelimit/           In-memory UTC fixed-window rate limiter
+  cursor/              HMAC-authenticated opaque query/sync cursors
+  storage/             SQLite WAL + sqlc-generated typed queries + 3-state tombstones
+  propagation/         Bounded peer propagation (Tor SOCKS5, zero 3xx redirects, jitter, Murm-Pow)
+  server/              MIP-03 POST-only HTTP handlers and streaming decompression guard
+  bridge/              Active-probing-resistant stealth reverse proxy
+examples/              Sample clearnet and .onion-only relay configurations
+sqlc.yaml              sqlc codegen configuration (SQLite -> internal/storage/dbgen)
+```
+
+## Build, Codegen, and Tests
+
+Requires Go 1.27+ (and `sqlc` only when modifying SQL files under `internal/storage/sqlc/`):
 
 ```sh
-sqlc generate   # after editing internal/storage/sqlc/{schema,queries}.sql
-go test ./...
+sqlc generate          # regenerate internal/storage/dbgen after SQL edits
 go vet ./...
+go test ./...
 go build ./cmd/murm-relay
 go build ./cmd/murm-bridge
 ```
 
-Cross-compile static Linux ARM64/AMD64 binaries directly from Windows/macOS (zero CGO):
+Cross-compile static Linux binaries with zero CGO from any OS:
 
 ```sh
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./cmd/murm-relay
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./cmd/murm-bridge
 ```
 
-## Run two local relays
+## Quickstart (Two Local Relays)
+
+Run Relay A (`127.0.0.1:8080`) and Relay B (`127.0.0.1:8081`) in separate terminals:
 
 ```sh
 go run ./cmd/murm-relay -config examples/relay-a.json
 go run ./cmd/murm-relay -config examples/relay-b.json
 ```
 
-Relay A listens on `127.0.0.1:8080` and Relay B on `127.0.0.1:8081`, automatically propagating newly accepted events within bounded budgets (zero `3xx` redirects, optional `Murm-Pow` solving).
-
-## Run an `.onion`-only core relay + disposable stealth bridge
-
-1. Configure Tor on the core host with an Onion Service v3 pointing to `127.0.0.1:8080` and Tor Proposal 327 rendezvous PoW enabled (`HiddenServicePoWDefensesEnabled 1`).
-2. Start the `.onion`-only core relay (automatically disables `scope: "ip"` buckets on `127.0.0.1`, enforces 100% Tor SOCKS5 outbound peer routing, adds propagation jitter, and persists zero IP/query logs):
+Inspect capabilities and policies:
 
 ```sh
-./murm-relay -config examples/relay-onion.json
+curl -s http://127.0.0.1:8080/info | jq .
 ```
 
-3. On a **separate** disposable clearnet host/CDN, start `murm-bridge` with a `>= 128-bit` random secret (via environment variable, never CLI args):
+Query current publications (`POST /events/query`):
 
 ```sh
-export MURM_BRIDGE_SECRET="<at-least-22-random-url-safe-chars>"
-export MURM_UPSTREAM_URL="http://<56-char-onion-id>.onion:8080"
-export MURM_TOR_SOCKS5="127.0.0.1:9050"
-./murm-bridge -listen 127.0.0.1:8443
+curl -s -X POST http://127.0.0.1:8080/events/query \
+  -H "Content-Type: application/json" \
+  -d '{"filters":[{"kinds":[1],"header":[{"path":"/status","op":"eq","value":"published"}]}],"limit":20,"view":"current"}'
 ```
 
-Any active probe to `/`, `/info`, `/events`, `/events/query`, or `/events/sync` without `/<MURM_BRIDGE_SECRET>/` receives the decoy site with zero `urn:murm:problem:*` leakage.
+Follow local admissions (`POST /events/sync`):
 
-## Implemented protocol highlights
+```sh
+curl -s -X POST http://127.0.0.1:8080/events/sync \
+  -H "Content-Type: application/json" \
+  -d '{"filters":[{"kinds":[1]}],"cursor":null,"limit":100}'
+```
 
-- **Strict JSON (`MIP-01`):** rejects duplicate object keys at any depth, lone UTF-16 surrogates, floats, and lossy rounding (`0.99999999999999999`); exact safe integers only (`-(2^53 - 1)` to `2^53 - 1`).
+## Censorship-Resilient Deployment (`.onion` Core + Stealth Bridge)
+
+To hide the core relay's real IP and keep clearnet domains disposable:
+
+1. **Core Relay Host (`.onion`-only):**
+   - Configure a Tor Onion Service v3 pointing to `127.0.0.1:8080` with Tor Proposal 327 rendezvous PoW enabled (`HiddenServicePoWDefensesEnabled 1`).
+   - Run `murm-relay` in `onion_only` mode (`examples/relay-onion.json`):
+     - Automatically disables per-IP rate-limit buckets on `127.0.0.1` so one attacker cannot lock out all users.
+     - Enforces `tor_socks5_addr` for 100% of outbound peer traffic (never opens direct clearnet TCP/DNS connections and never follows HTTP `3xx` redirects).
+     - Adds configurable random propagation delay jitter (`propagation_jitter_ms`) and persists zero IP or query logs to disk.
+
+   ```sh
+   ./murm-relay -config examples/relay-onion.json
+   ```
+
+2. **Separate Disposable Clearnet Host (`murm-bridge`):**
+   - Place TLS/HTTPS (e.g. Caddy, Nginx, or a CDN) in front of `murm-bridge`.
+   - Provide a `>= 128-bit` random secret (`>= 22` characters of `[A-Za-z0-9._~-]`) via environment variable (never CLI flags):
+
+   ```sh
+   export MURM_BRIDGE_SECRET="<at-least-22-random-url-safe-chars>"
+   export MURM_UPSTREAM_URL="http://<56-char-onion-id>.onion:8080"
+   export MURM_TOR_SOCKS5="127.0.0.1:9050"
+   ./murm-bridge -listen 127.0.0.1:8443
+   ```
+
+   - Any unprefixed probe (`/`, `/info`, `/events`, `/events/query`, `/events/sync`, any HTTP method) receives the decoy HTML response with zero `application/problem+json` or `urn:murm:problem:*` leakage.
+   - Valid `/<MURM_BRIDGE_SECRET>/*` traffic strips client IP forwarding headers (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`), preserves the stealth prefix in `Location`, forces `Cache-Control: no-store`, and forwards over Tor to the `.onion` core.
+
+## Protocol & Security Highlights
+
+- **Strict JSON (`MIP-01`):** Rejects duplicate object keys at any depth, lone UTF-16 surrogates, floating-point numbers, and lossy rounding (`0.99999999999999999`). Numbers are restricted to exact safe integers (`-(2^53 - 1)` to `2^53 - 1`).
 - **JCS + Ed25519 (`MIP-02`):** RFC 8785 UTF-16 code-unit key sorting, SHA-256 `id`, 46-byte domain-separated signing (`"murm-event-v1\0" || raw_id`), standard RFC 8032 `S < L` verification, plus `header.pow` and 70-byte `murm-pow-v1\0` submission PoW verified against exact MIP-02 test vectors.
-- **POST-only HTTP (`MIP-03`):** `POST /events`, `GET /events/{id}` (immutable `ETag`/`Cache-Control`), `POST /events/query` (live keyset `raw` + `view: current`, `limit` unbound from cursor), `POST /events/sync` (admission order), `GET /info`, streaming gzip zip-bomb cutoff, and stateless HMAC `422 pow_required`.
-- **3-State Anti-Rollback (`MIP-03`/`MIP-04`):** Active publications and Protected tombstones (lower revisions still servable) never resurrect older editions; Orphan tombstones (no revisions servable) are garbage-collected or reclaimed oldest-first under budget pressure so the relay cannot be permanently bricked.
-- **Offline `.murm` codec (`MIP-06`):** streaming NDJSON reader/writer (`internal/protocol/bundle.go`) with line-size bounds, CRLF tolerance, ID deduplication, and per-line fault isolation.
+- **POST-Only HTTP (`MIP-03`):** `POST /events`, `GET /events/{id}` (immutable `ETag` and `Cache-Control`), `POST /events/query` (live keyset pagination with `limit` unbound from cursor), `POST /events/sync`, `GET /info`, streaming `gzip` cutoff against decompression bombs, and startup `response_bytes` invariants against sync poison pills.
+- **Permissionless Anti-Spam (`MIP-02` / `MIP-03`):** Optional PoW supports both portable `header.pow` and stateless HMAC-authenticated `422 pow_required` challenges (`Murm-Pow: <challenge>:<nonce>`), allowing third-party `.murm` carriers and peer relays to satisfy PoW without the signer's private key and with zero per-challenge server RAM state.
+- **3-State Anti-Rollback (`MIP-03` / `MIP-04`):** Tracks **Active** publications, **Protected** tombstones (winning revision expired while lower revisions remain servable), and **Orphan** tombstones (no revisions servable), reclaiming orphans oldest-first under budget pressure so open admission cannot permanently brick the relay.
+- **Offline `.murm` Codec (`MIP-06`):** Streaming NDJSON reader/writer (`internal/protocol/bundle.go`) with line-byte caps, CRLF tolerance, per-line verification isolation, and ID deduplication.
+
+## Scope and Status
+
+This is an experimental draft implementation targeting the `publications-test-v1` profile (`kind: 1`). It has not undergone an external security audit. Higher-level draft areas—OHTTP encapsulation (`RFC 9458`), signed relay announcements (`GET /relays`), `MIP-10` key delegation/revocation, set reconciliation, and `MIP-07` private messaging—are outside this initial milestone.
 
 ## License
 

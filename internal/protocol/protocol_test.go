@@ -204,12 +204,12 @@ func TestPublicationValidationAndBundle(t *testing.T) {
 		CreatedAt: 1710000000,
 		Kind:      1,
 		Header: map[string]any{
-			"publication": "artigo-123",
+			"publication": "article-123",
 			"revision":    int64(1),
 			"status":      "published",
 			"title":       "Network blocking",
-			"topics":      []any{"tecnologia"},
-			"language":    "pt-BR",
+			"topics":      []any{"technology"},
+			"language":    "en-US",
 			"references": []any{
 				map[string]any{
 					"id":        "rfc9505",
@@ -226,7 +226,7 @@ func TestPublicationValidationAndBundle(t *testing.T) {
 		t.Fatal(err)
 	}
 	meta, err := ValidatePublication(ev)
-	if err != nil || meta.Publication != "artigo-123" || meta.Revision != 1 || meta.Status != "published" {
+	if err != nil || meta.Publication != "article-123" || meta.Revision != 1 || meta.Status != "published" {
 		t.Fatalf("ValidatePublication failed: meta=%+v err=%v", meta, err)
 	}
 
