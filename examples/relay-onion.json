@@ -1,0 +1,15 @@
+{
+  "listen_addr": "127.0.0.1:8080",
+  "db_path": ".murm-data/relay-onion.db",
+  "relay_id": "onion-core-relay",
+  "network_mode": "onion_only",
+  "tor_socks5_addr": "127.0.0.1:9050",
+  "peers": [],
+  "pow": {
+    "default_min_bits": 12,
+    "max_required_bits": 24
+  },
+  "current_pow_bits": 12,
+  "max_outbound_pow_bits": 16,
+  "propagation_jitter_ms": 1500
+}
