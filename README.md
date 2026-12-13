@@ -10,6 +10,7 @@ Includes two static binaries:
 ## Build and test
 
 ```sh
+sqlc generate   # after editing internal/storage/sqlc/{schema,queries}.sql
 go test ./...
 go vet ./...
 go build ./cmd/murm-relay

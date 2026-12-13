@@ -1,11 +1,15 @@
 package storage
 
 import (
+	"context"
 	"encoding/json"
 
 	"github.com/mi66mc/murm-relay/internal/cursor"
 	"github.com/mi66mc/murm-relay/internal/protocol"
+	"github.com/mi66mc/murm-relay/internal/storage/dbgen"
 )
+
+const syncBatchSize int64 = 256
 
 // SyncOptions supplies limits and cursor parameters for SyncEvents.
 type SyncOptions struct {
@@ -16,24 +20,15 @@ type SyncOptions struct {
 	StartAfterSeq    int64
 }
 
-// SyncEvents streams locally admitted events ordered by admission_seq ASC
-// (never created_at), advancing cursors cleanly across non-matching/expired rows.
+// SyncEvents streams locally admitted events in bounded SQLite chunks ordered by
+// admission_seq ASC (never created_at), advancing cursors cleanly across
+// non-matching/expired rows.
 func (s *Store) SyncEvents(req *protocol.SyncRequest, opts SyncOptions, codec *cursor.Codec) (*protocol.SyncResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	ctx := context.Background()
 	now := s.nowFn().Unix()
-
-	rows, err := s.db.Query(`
-		SELECT admission_seq, raw_json, max_retain_until
-		FROM events
-		WHERE admission_seq > ?
-		ORDER BY admission_seq ASC
-	`, opts.StartAfterSeq)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
 
 	const wrapperOverhead int64 = 128
 	const cursorEstimate int64 = 300
@@ -42,54 +37,65 @@ func (s *Store) SyncEvents(req *protocol.SyncRequest, opts SyncOptions, codec *c
 	matched := make([]json.RawMessage, 0, req.Limit)
 	var usedBytes int64
 	lastSeq := opts.StartAfterSeq
+	scanAfterSeq := opts.StartAfterSeq
 	hasMore := false
 
-	for rows.Next() {
-		var seq int64
-		var raw []byte
-		var maxRetain *int64
-		if err := rows.Scan(&seq, &raw, &maxRetain); err != nil {
+	for {
+		rows, err := s.q.ListSyncEventsAfterSeq(ctx, dbgen.ListSyncEventsAfterSeqParams{
+			AdmissionSeq: scanAfterSeq,
+			Limit:        syncBatchSize,
+		})
+		if err != nil {
 			return nil, err
 		}
-
-		// Skip expired events while still advancing cursor cleanly.
-		if maxRetain != nil && *maxRetain <= now {
-			lastSeq = seq
-			continue
-		}
-
-		ev, err := protocol.ParseAndVerifyEvent(raw, opts.MaxJSONDepth)
-		if err != nil {
-			lastSeq = seq
-			continue
-		}
-		if !protocol.MatchFilters(ev, req.Filters) {
-			lastSeq = seq
-			continue
-		}
-
-		evLen := int64(len(raw)) + 1
-		if int64(len(matched)) >= req.Limit {
-			hasMore = true
-			break
-		}
-		if len(matched) == 0 && evLen > byteBudget {
-			return nil, ErrOversizedServableEvent
-		}
-		if len(matched) > 0 && usedBytes+evLen > byteBudget {
-			hasMore = true
+		if len(rows) == 0 {
 			break
 		}
 
-		cp := append([]byte(nil), raw...)
-		matched = append(matched, json.RawMessage(cp))
-		usedBytes += evLen
-		lastSeq = seq
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+		for _, row := range rows {
+			scanAfterSeq = row.AdmissionSeq
+
+			// Skip expired events while still advancing cursor cleanly.
+			if row.MaxRetainUntil.Valid && row.MaxRetainUntil.Int64 <= now {
+				lastSeq = row.AdmissionSeq
+				continue
+			}
+
+			ev, err := protocol.ParseAndVerifyEvent(row.RawJson, opts.MaxJSONDepth)
+			if err != nil {
+				lastSeq = row.AdmissionSeq
+				continue
+			}
+			if !protocol.MatchFilters(ev, req.Filters) {
+				lastSeq = row.AdmissionSeq
+				continue
+			}
+
+			evLen := int64(len(row.RawJson)) + 1
+			if int64(len(matched)) >= req.Limit {
+				hasMore = true
+				goto done
+			}
+			if len(matched) == 0 && evLen > byteBudget {
+				return nil, ErrOversizedServableEvent
+			}
+			if len(matched) > 0 && usedBytes+evLen > byteBudget {
+				hasMore = true
+				goto done
+			}
+
+			cp := append([]byte(nil), row.RawJson...)
+			matched = append(matched, json.RawMessage(cp))
+			usedBytes += evLen
+			lastSeq = row.AdmissionSeq
+		}
+
+		if int64(len(rows)) < syncBatchSize {
+			break
+		}
 	}
 
+done:
 	tok, err := codec.EncodeSync(opts.FilterHash, s.storeEpoch, lastSeq, opts.CursorTTLSeconds)
 	if err != nil {
 		return nil, err

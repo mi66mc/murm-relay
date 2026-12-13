@@ -1,8 +1,10 @@
 package storage
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
+	_ "embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -12,7 +14,12 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/mi66mc/murm-relay/internal/storage/dbgen"
 )
+
+//go:embed sqlc/schema.sql
+var schemaSQL string
 
 var (
 	ErrStorageFull                = errors.New("relay storage capacity exceeded")
@@ -21,10 +28,10 @@ var (
 	ErrNotFound                   = errors.New("event not found")
 )
 
-// Store wraps SQLite WAL storage for events, admission ordering, and 3-state
-// publication high-water records.
+// Store wraps SQLite WAL storage backed by sqlc-generated typed queries.
 type Store struct {
 	db                          *sql.DB
+	q                           *dbgen.Queries
 	mu                          sync.Mutex
 	maxStorageBytes             int64
 	maxPublicationStates        int64
@@ -62,12 +69,13 @@ func Open(opts Options) (*Store, error) {
 	// Single-writer connection pool prevents SQLITE_BUSY contention on WAL writes.
 	db.SetMaxOpenConns(1)
 
-	if err := migrate(db); err != nil {
+	if _, err := db.Exec(schemaSQL); err != nil {
 		_ = db.Close()
-		return nil, err
+		return nil, fmt.Errorf("apply schema: %w", err)
 	}
 
-	epoch, secret, err := loadOrInitMeta(db)
+	q := dbgen.New(db)
+	epoch, secret, err := loadOrInitMeta(context.Background(), q)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -75,6 +83,7 @@ func Open(opts Options) (*Store, error) {
 
 	return &Store{
 		db:                          db,
+		q:                           q,
 		maxStorageBytes:             opts.MaxStorageBytes,
 		maxPublicationStates:        opts.MaxPublicationStates,
 		publicationTombstoneSeconds: opts.PublicationTombstoneSeconds,
@@ -103,84 +112,25 @@ func (s *Store) SetClock(fn func() time.Time) {
 	s.nowFn = fn
 }
 
-func migrate(db *sql.DB) error {
-	const schema = `
-CREATE TABLE IF NOT EXISTS meta (
-	key TEXT PRIMARY KEY,
-	value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS events (
-	admission_seq INTEGER PRIMARY KEY AUTOINCREMENT,
-	id TEXT NOT NULL UNIQUE,
-	signer TEXT NOT NULL,
-	kind INTEGER NOT NULL,
-	created_at INTEGER NOT NULL,
-	admitted_at INTEGER NOT NULL,
-	retain_until INTEGER,
-	max_retain_until INTEGER,
-	publication TEXT,
-	revision INTEGER,
-	status TEXT,
-	raw_json BLOB NOT NULL,
-	size_bytes INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_events_created_id
-	ON events (created_at DESC, id DESC);
-
-CREATE INDEX IF NOT EXISTS idx_events_pub_lookup
-	ON events (signer, kind, publication, revision DESC, id DESC);
-
-CREATE INDEX IF NOT EXISTS idx_events_max_retain
-	ON events (max_retain_until)
-	WHERE max_retain_until IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS publication_states (
-	signer TEXT NOT NULL,
-	kind INTEGER NOT NULL,
-	publication TEXT NOT NULL,
-	win_revision INTEGER NOT NULL,
-	win_id TEXT NOT NULL,
-	win_status TEXT NOT NULL,
-	win_created_at INTEGER NOT NULL,
-	win_servable INTEGER NOT NULL,
-	lower_retained_count INTEGER NOT NULL,
-	tombstone_expires_at INTEGER,
-	updated_at INTEGER NOT NULL,
-	PRIMARY KEY (signer, kind, publication)
-);
-
-CREATE INDEX IF NOT EXISTS idx_pub_states_current_keyset
-	ON publication_states (kind, win_servable, win_created_at DESC, win_id DESC);
-
-CREATE INDEX IF NOT EXISTS idx_pub_states_orphans
-	ON publication_states (win_servable, lower_retained_count, updated_at ASC);
-`
-	_, err := db.Exec(schema)
-	return err
-}
-
-func loadOrInitMeta(db *sql.DB) (string, []byte, error) {
-	var epoch, secretHex string
-	err := db.QueryRow(`SELECT value FROM meta WHERE key = 'store_epoch'`).Scan(&epoch)
+func loadOrInitMeta(ctx context.Context, q *dbgen.Queries) (string, []byte, error) {
+	epoch, err := q.GetMeta(ctx, "store_epoch")
 	if errors.Is(err, sql.ErrNoRows) {
 		var b [16]byte
 		_, _ = rand.Read(b[:])
 		epoch = hex.EncodeToString(b[:])
-		if _, err := db.Exec(`INSERT INTO meta (key, value) VALUES ('store_epoch', ?)`, epoch); err != nil {
+		if err := q.InsertMeta(ctx, dbgen.InsertMetaParams{Key: "store_epoch", Value: epoch}); err != nil {
 			return "", nil, err
 		}
 	} else if err != nil {
 		return "", nil, err
 	}
 
-	err = db.QueryRow(`SELECT value FROM meta WHERE key = 'cursor_secret'`).Scan(&secretHex)
+	secretHex, err := q.GetMeta(ctx, "cursor_secret")
 	if errors.Is(err, sql.ErrNoRows) {
 		var b [32]byte
 		_, _ = rand.Read(b[:])
 		secretHex = hex.EncodeToString(b[:])
-		if _, err := db.Exec(`INSERT INTO meta (key, value) VALUES ('cursor_secret', ?)`, secretHex); err != nil {
+		if err := q.InsertMeta(ctx, dbgen.InsertMetaParams{Key: "cursor_secret", Value: secretHex}); err != nil {
 			return "", nil, err
 		}
 	} else if err != nil {

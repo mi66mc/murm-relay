@@ -1,11 +1,13 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 
 	"github.com/mi66mc/murm-relay/internal/protocol"
+	"github.com/mi66mc/murm-relay/internal/storage/dbgen"
 )
 
 // AdmitResult describes the atomic outcome of POST /events storage.
@@ -23,25 +25,17 @@ func (s *Store) LookupServable(id string) (bool, *int64, error) {
 	defer s.mu.Unlock()
 	now := s.nowFn().Unix()
 
-	var retainUntil sql.NullInt64
-	err := s.db.QueryRow(`
-		SELECT retain_until
-		FROM events
-		WHERE id = ?
-		  AND (max_retain_until IS NULL OR max_retain_until > ?)
-	`, id, now).Scan(&retainUntil)
+	row, err := s.q.LookupServableEvent(context.Background(), dbgen.LookupServableEventParams{
+		ID:             id,
+		MaxRetainUntil: sql.NullInt64{Int64: now, Valid: true},
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil, nil
 	}
 	if err != nil {
 		return false, nil, err
 	}
-	var ptr *int64
-	if retainUntil.Valid {
-		v := retainUntil.Int64
-		ptr = &v
-	}
-	return true, ptr, nil
+	return true, nullInt64Ptr(row.RetainUntil), nil
 }
 
 // GetEvent fetches a locally servable event's canonical JSON and retain_until.
@@ -50,26 +44,17 @@ func (s *Store) GetEvent(id string) ([]byte, *int64, error) {
 	defer s.mu.Unlock()
 	now := s.nowFn().Unix()
 
-	var raw []byte
-	var retainUntil sql.NullInt64
-	err := s.db.QueryRow(`
-		SELECT raw_json, retain_until
-		FROM events
-		WHERE id = ?
-		  AND (max_retain_until IS NULL OR max_retain_until > ?)
-	`, id, now).Scan(&raw, &retainUntil)
+	row, err := s.q.GetServableEvent(context.Background(), dbgen.GetServableEventParams{
+		ID:             id,
+		MaxRetainUntil: sql.NullInt64{Int64: now, Valid: true},
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, nil, err
 	}
-	var ptr *int64
-	if retainUntil.Valid {
-		v := retainUntil.Int64
-		ptr = &v
-	}
-	return raw, ptr, nil
+	return row.RawJson, nullInt64Ptr(row.RetainUntil), nil
 }
 
 // AdmitEvent atomically stores a verified event, records admission order, and
@@ -79,38 +64,31 @@ func (s *Store) AdmitEvent(ev *protocol.Event, pubMeta *protocol.PublicationMeta
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	ctx := context.Background()
 	now := s.nowFn().Unix()
-	tx, err := s.db.Begin()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	qtx := s.q.WithTx(tx)
 
 	// Evict any expired events and expired orphan tombstones first.
-	if err := s.sweepTx(tx, now); err != nil {
+	if err := s.sweepTx(ctx, qtx, now); err != nil {
 		return nil, err
 	}
 
 	// Re-check servable duplicate inside the transaction.
-	var existingRetain sql.NullInt64
-	var existingSeq int64
-	err = tx.QueryRow(`
-		SELECT admission_seq, retain_until
-		FROM events
-		WHERE id = ?
-		  AND (max_retain_until IS NULL OR max_retain_until > ?)
-	`, ev.ID, now).Scan(&existingSeq, &existingRetain)
+	existing, err := qtx.LookupServableEvent(ctx, dbgen.LookupServableEventParams{
+		ID:             ev.ID,
+		MaxRetainUntil: sql.NullInt64{Int64: now, Valid: true},
+	})
 	if err == nil {
-		var ptr *int64
-		if existingRetain.Valid {
-			v := existingRetain.Int64
-			ptr = &v
-		}
 		return &AdmitResult{
 			ID:            ev.ID,
 			AlreadyStored: true,
-			RetainUntil:   ptr,
-			AdmissionSeq:  existingSeq,
+			RetainUntil:   nullInt64Ptr(existing.RetainUntil),
+			AdmissionSeq:  existing.AdmissionSeq,
 		}, nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -118,8 +96,8 @@ func (s *Store) AdmitEvent(ev *protocol.Event, pubMeta *protocol.PublicationMeta
 
 	// Enforce storage byte budget before acknowledging.
 	if s.maxStorageBytes > 0 {
-		var usedBytes int64
-		if err := tx.QueryRow(`SELECT COALESCE(SUM(size_bytes), 0) FROM events`).Scan(&usedBytes); err != nil {
+		usedBytes, err := qtx.SumEventBytes(ctx)
+		if err != nil {
 			return nil, err
 		}
 		if usedBytes+int64(len(ev.Canonical)) > s.maxStorageBytes {
@@ -128,52 +106,49 @@ func (s *Store) AdmitEvent(ev *protocol.Event, pubMeta *protocol.PublicationMeta
 	}
 
 	var retainUntil *int64
-	var retainVal any
+	var retainNull sql.NullInt64
 	if policy.RetentionSeconds != nil {
 		v := now + *policy.RetentionSeconds
 		retainUntil = &v
-		retainVal = v
+		retainNull = sql.NullInt64{Int64: v, Valid: true}
 	}
-	var maxRetainVal any
+	var maxRetainNull sql.NullInt64
 	if policy.MaxRetentionSeconds != nil {
-		maxRetainVal = now + *policy.MaxRetentionSeconds
+		maxRetainNull = sql.NullInt64{Int64: now + *policy.MaxRetentionSeconds, Valid: true}
 	}
 
-	var pubVal, revVal, statusVal any
+	var pubNull, statusNull sql.NullString
+	var revNull sql.NullInt64
 	if pubMeta != nil {
-		pubVal = pubMeta.Publication
-		revVal = pubMeta.Revision
-		statusVal = pubMeta.Status
-	}
+		pubNull = sql.NullString{String: pubMeta.Publication, Valid: true}
+		revNull = sql.NullInt64{Int64: pubMeta.Revision, Valid: true}
+		statusNull = sql.NullString{String: pubMeta.Status, Valid: true}
 
-	// If this is a publication, check/update publication_states before committing.
-	if pubMeta != nil {
-		if err := s.ensurePublicationSlotTx(tx, ev.Signer, ev.Kind, pubMeta.Publication); err != nil {
+		if err := s.ensurePublicationSlotTx(ctx, qtx, ev.Signer, ev.Kind, pubMeta.Publication); err != nil {
 			return nil, err
 		}
 	}
 
-	res, err := tx.Exec(`
-		INSERT INTO events (
-			id, signer, kind, created_at, admitted_at,
-			retain_until, max_retain_until,
-			publication, revision, status,
-			raw_json, size_bytes
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, ev.ID, ev.Signer, ev.Kind, ev.CreatedAt, now,
-		retainVal, maxRetainVal,
-		pubVal, revVal, statusVal,
-		ev.Canonical, len(ev.Canonical))
+	seq, err := qtx.InsertEvent(ctx, dbgen.InsertEventParams{
+		ID:             ev.ID,
+		Signer:         ev.Signer,
+		Kind:           ev.Kind,
+		CreatedAt:      ev.CreatedAt,
+		AdmittedAt:     now,
+		RetainUntil:    retainNull,
+		MaxRetainUntil: maxRetainNull,
+		Publication:    pubNull,
+		Revision:       revNull,
+		Status:         statusNull,
+		RawJson:        ev.Canonical,
+		SizeBytes:      int64(len(ev.Canonical)),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("insert event: %w", err)
 	}
-	seq, err := res.LastInsertId()
-	if err != nil {
-		return nil, err
-	}
 
 	if pubMeta != nil {
-		if err := s.upsertPublicationStateTx(tx, ev, pubMeta, now); err != nil {
+		if err := s.upsertPublicationStateTx(ctx, qtx, ev, pubMeta, now); err != nil {
 			return nil, err
 		}
 	}
@@ -196,66 +171,43 @@ func (s *Store) AdmitEvent(ev *protocol.Event, pubMeta *protocol.PublicationMeta
 func (s *Store) SweepExpired() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ctx := context.Background()
 	now := s.nowFn().Unix()
-	tx, err := s.db.Begin()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := s.sweepTx(tx, now); err != nil {
+	if err := s.sweepTx(ctx, s.q.WithTx(tx), now); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-type pubKey struct {
-	signer      string
-	kind        int64
-	publication string
-}
+func (s *Store) sweepTx(ctx context.Context, qtx *dbgen.Queries, now int64) error {
+	nowNull := sql.NullInt64{Int64: now, Valid: true}
 
-func (s *Store) sweepTx(tx *sql.Tx, now int64) error {
 	// 1. Identify publications affected by expiring events.
-	rows, err := tx.Query(`
-		SELECT DISTINCT signer, kind, publication
-		FROM events
-		WHERE max_retain_until IS NOT NULL
-		  AND max_retain_until <= ?
-		  AND publication IS NOT NULL
-	`, now)
+	affected, err := qtx.ListAffectedExpiringPublications(ctx, nowNull)
 	if err != nil {
-		return err
-	}
-	var affected []pubKey
-	for rows.Next() {
-		var k pubKey
-		if err := rows.Scan(&k.signer, &k.kind, &k.publication); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		affected = append(affected, k)
-	}
-	if err := rows.Close(); err != nil {
 		return err
 	}
 
 	// 2. Delete expired events.
-	if _, err := tx.Exec(`
-		DELETE FROM events
-		WHERE max_retain_until IS NOT NULL AND max_retain_until <= ?
-	`, now); err != nil {
+	if err := qtx.DeleteExpiredEvents(ctx, nowNull); err != nil {
 		return err
 	}
 
 	// 3. Recompute 3-state fields for each affected publication.
 	for _, pk := range affected {
-		var winID string
-		var existingTombExp sql.NullInt64
-		err := tx.QueryRow(`
-			SELECT win_id, tombstone_expires_at
-			FROM publication_states
-			WHERE signer = ? AND kind = ? AND publication = ?
-		`, pk.signer, pk.kind, pk.publication).Scan(&winID, &existingTombExp)
+		if !pk.Publication.Valid {
+			continue
+		}
+		state, err := qtx.GetPublicationState(ctx, dbgen.GetPublicationStateParams{
+			Signer:      pk.Signer,
+			Kind:        pk.Kind,
+			Publication: pk.Publication.String,
+		})
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
@@ -263,65 +215,61 @@ func (s *Store) sweepTx(tx *sql.Tx, now int64) error {
 			return err
 		}
 
-		var winExists int
-		if err := tx.QueryRow(`SELECT COUNT(1) FROM events WHERE id = ?`, winID).Scan(&winExists); err != nil {
+		winExists, err := qtx.CountEventByID(ctx, state.WinID)
+		if err != nil {
 			return err
 		}
-		var lowerCount int
-		if err := tx.QueryRow(`
-			SELECT COUNT(1) FROM events
-			WHERE signer = ? AND kind = ? AND publication = ? AND id != ?
-		`, pk.signer, pk.kind, pk.publication, winID).Scan(&lowerCount); err != nil {
+		lowerCount, err := qtx.CountLowerRevisions(ctx, dbgen.CountLowerRevisionsParams{
+			Signer:      pk.Signer,
+			Kind:        pk.Kind,
+			Publication: pk.Publication,
+			ID:          state.WinID,
+		})
+		if err != nil {
 			return err
 		}
 
-		var tombExp any
+		var tombExp sql.NullInt64
 		if winExists == 0 && lowerCount == 0 {
-			// Transition to Orphan Tombstone (no revisions servable locally).
-			if existingTombExp.Valid {
-				tombExp = existingTombExp.Int64
+			if state.TombstoneExpiresAt.Valid {
+				tombExp = state.TombstoneExpiresAt
 			} else {
-				tombExp = now + s.publicationTombstoneSeconds
+				tombExp = sql.NullInt64{Int64: now + s.publicationTombstoneSeconds, Valid: true}
 			}
 		}
 
-		if _, err := tx.Exec(`
-			UPDATE publication_states
-			SET win_servable = ?, lower_retained_count = ?, tombstone_expires_at = ?, updated_at = ?
-			WHERE signer = ? AND kind = ? AND publication = ?
-		`, winExists, lowerCount, tombExp, now, pk.signer, pk.kind, pk.publication); err != nil {
+		if err := qtx.UpdatePublicationStateSweep(ctx, dbgen.UpdatePublicationStateSweepParams{
+			WinServable:        winExists,
+			LowerRetainedCount: lowerCount,
+			TombstoneExpiresAt: tombExp,
+			UpdatedAt:          now,
+			Signer:             pk.Signer,
+			Kind:               pk.Kind,
+			Publication:        pk.Publication.String,
+		}); err != nil {
 			return err
 		}
 	}
 
 	// 4. Garbage-collect expired orphan tombstones.
-	if _, err := tx.Exec(`
-		DELETE FROM publication_states
-		WHERE win_servable = 0
-		  AND lower_retained_count = 0
-		  AND tombstone_expires_at IS NOT NULL
-		  AND tombstone_expires_at <= ?
-	`, now); err != nil {
-		return err
-	}
-
-	return nil
+	return qtx.DeleteExpiredOrphanTombstones(ctx, nowNull)
 }
 
-func (s *Store) ensurePublicationSlotTx(tx *sql.Tx, signer string, kind int64, publication string) error {
-	var exists int
-	if err := tx.QueryRow(`
-		SELECT COUNT(1) FROM publication_states
-		WHERE signer = ? AND kind = ? AND publication = ?
-	`, signer, kind, publication).Scan(&exists); err != nil {
+func (s *Store) ensurePublicationSlotTx(ctx context.Context, qtx *dbgen.Queries, signer string, kind int64, publication string) error {
+	exists, err := qtx.CountPublicationStateExists(ctx, dbgen.CountPublicationStateExistsParams{
+		Signer:      signer,
+		Kind:        kind,
+		Publication: publication,
+	})
+	if err != nil {
 		return err
 	}
 	if exists > 0 {
 		return nil
 	}
 
-	var total int64
-	if err := tx.QueryRow(`SELECT COUNT(1) FROM publication_states`).Scan(&total); err != nil {
+	total, err := qtx.CountAllPublicationStates(ctx)
+	if err != nil {
 		return err
 	}
 	if total < s.maxPublicationStates {
@@ -330,15 +278,7 @@ func (s *Store) ensurePublicationSlotTx(tx *sql.Tx, signer string, kind int64, p
 
 	// MIP-03 / MIP-04: under budget pressure, reclaim oldest ORPHAN tombstone first
 	// (win_servable = 0 AND lower_retained_count = 0). Never evict Active or Protected!
-	var oSigner, oPub string
-	var oKind int64
-	err := tx.QueryRow(`
-		SELECT signer, kind, publication
-		FROM publication_states
-		WHERE win_servable = 0 AND lower_retained_count = 0
-		ORDER BY updated_at ASC
-		LIMIT 1
-	`).Scan(&oSigner, &oKind, &oPub)
+	orphan, err := qtx.GetOldestOrphanTombstone(ctx)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrPublicationStateBudgetFull
 	}
@@ -346,83 +286,80 @@ func (s *Store) ensurePublicationSlotTx(tx *sql.Tx, signer string, kind int64, p
 		return err
 	}
 
-	if _, err := tx.Exec(`
-		DELETE FROM publication_states
-		WHERE signer = ? AND kind = ? AND publication = ?
-	`, oSigner, oKind, oPub); err != nil {
-		return err
-	}
-	return nil
+	return qtx.DeletePublicationState(ctx, dbgen.DeletePublicationStateParams{
+		Signer:      orphan.Signer,
+		Kind:        orphan.Kind,
+		Publication: orphan.Publication,
+	})
 }
 
-func (s *Store) upsertPublicationStateTx(tx *sql.Tx, ev *protocol.Event, pm *protocol.PublicationMeta, now int64) error {
-	var winRev int64
-	var winID string
-	var winServable, lowerCount int
-	err := tx.QueryRow(`
-		SELECT win_revision, win_id, win_servable, lower_retained_count
-		FROM publication_states
-		WHERE signer = ? AND kind = ? AND publication = ?
-	`, ev.Signer, ev.Kind, pm.Publication).Scan(&winRev, &winID, &winServable, &lowerCount)
-
+func (s *Store) upsertPublicationStateTx(ctx context.Context, qtx *dbgen.Queries, ev *protocol.Event, pm *protocol.PublicationMeta, now int64) error {
+	state, err := qtx.GetPublicationState(ctx, dbgen.GetPublicationStateParams{
+		Signer:      ev.Signer,
+		Kind:        ev.Kind,
+		Publication: pm.Publication,
+	})
 	if errors.Is(err, sql.ErrNoRows) {
-		_, err = tx.Exec(`
-			INSERT INTO publication_states (
-				signer, kind, publication,
-				win_revision, win_id, win_status, win_created_at,
-				win_servable, lower_retained_count, tombstone_expires_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?)
-		`, ev.Signer, ev.Kind, pm.Publication, pm.Revision, ev.ID, pm.Status, ev.CreatedAt, now)
-		return err
+		return qtx.InsertPublicationState(ctx, dbgen.InsertPublicationStateParams{
+			Signer:       ev.Signer,
+			Kind:         ev.Kind,
+			Publication:  pm.Publication,
+			WinRevision:  pm.Revision,
+			WinID:        ev.ID,
+			WinStatus:    pm.Status,
+			WinCreatedAt: ev.CreatedAt,
+			UpdatedAt:    now,
+		})
 	}
 	if err != nil {
 		return err
 	}
 
-	cmp := protocol.ComparePublicationPreference(pm.Revision, ev.ID, winRev, winID)
+	cmp := protocol.ComparePublicationPreference(pm.Revision, ev.ID, state.WinRevision, state.WinID)
 	if cmp > 0 {
-		// New event is the new winner! Old winner (if still servable) becomes a lower revision.
-		newLower := lowerCount + winServable
-		_, err = tx.Exec(`
-			UPDATE publication_states
-			SET win_revision = ?, win_id = ?, win_status = ?, win_created_at = ?,
-			    win_servable = 1, lower_retained_count = ?, tombstone_expires_at = NULL, updated_at = ?
-			WHERE signer = ? AND kind = ? AND publication = ?
-		`, pm.Revision, ev.ID, pm.Status, ev.CreatedAt, newLower, now, ev.Signer, ev.Kind, pm.Publication)
-		return err
+		return qtx.UpdatePublicationStateWinner(ctx, dbgen.UpdatePublicationStateWinnerParams{
+			WinRevision:        pm.Revision,
+			WinID:              ev.ID,
+			WinStatus:          pm.Status,
+			WinCreatedAt:       ev.CreatedAt,
+			LowerRetainedCount: state.LowerRetainedCount + state.WinServable,
+			UpdatedAt:          now,
+			Signer:             ev.Signer,
+			Kind:               ev.Kind,
+			Publication:        pm.Publication,
+		})
 	}
 	if cmp < 0 {
-		// Lower revision admitted late: keep higher winner intact, increment lower_retained_count
-		// (converting any Orphan Tombstone back to Protected Tombstone!).
-		_, err = tx.Exec(`
-			UPDATE publication_states
-			SET lower_retained_count = lower_retained_count + 1,
-			    tombstone_expires_at = NULL,
-			    updated_at = ?
-			WHERE signer = ? AND kind = ? AND publication = ?
-		`, now, ev.Signer, ev.Kind, pm.Publication)
-		return err
+		return qtx.IncrementPublicationLowerCount(ctx, dbgen.IncrementPublicationLowerCountParams{
+			UpdatedAt:   now,
+			Signer:      ev.Signer,
+			Kind:        ev.Kind,
+			Publication: pm.Publication,
+		})
 	}
-	// cmp == 0 means the previously expired winner itself was re-admitted!
-	_, err = tx.Exec(`
-		UPDATE publication_states
-		SET win_servable = 1, tombstone_expires_at = NULL, updated_at = ?
-		WHERE signer = ? AND kind = ? AND publication = ?
-	`, now, ev.Signer, ev.Kind, pm.Publication)
-	return err
+	return qtx.MarkPublicationWinnerServable(ctx, dbgen.MarkPublicationWinnerServableParams{
+		UpdatedAt:   now,
+		Signer:      ev.Signer,
+		Kind:        ev.Kind,
+		Publication: pm.Publication,
+	})
 }
 
-// PublicationStateCount returns counts of (total, active, protected, orphan) for diagnostics/tests.
+// PublicationStateCounts returns counts of (total, active, protected, orphan) for diagnostics/tests.
 func (s *Store) PublicationStateCounts() (total, active, protected, orphan int64, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err = s.db.QueryRow(`
-		SELECT
-			COUNT(1),
-			COALESCE(SUM(CASE WHEN win_servable = 1 THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN win_servable = 0 AND lower_retained_count > 0 THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN win_servable = 0 AND lower_retained_count = 0 THEN 1 ELSE 0 END), 0)
-		FROM publication_states
-	`).Scan(&total, &active, &protected, &orphan)
-	return
+	row, err := s.q.GetPublicationStateCounts(context.Background())
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	return row.TotalCount, row.ActiveCount, row.ProtectedCount, row.OrphanCount, nil
+}
+
+func nullInt64Ptr(v sql.NullInt64) *int64 {
+	if !v.Valid {
+		return nil
+	}
+	x := v.Int64
+	return &x
 }
