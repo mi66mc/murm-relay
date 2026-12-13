@@ -8,10 +8,11 @@ import (
 )
 
 type bucketKey struct {
-	op    string
-	scope string
-	ip    string
-	win   int64
+	op            string
+	scope         string
+	ip            string
+	windowSeconds int64
+	win           int64
 }
 
 // Limiter implements MIP-03 UTC-aligned fixed-window rate limits strictly in RAM
@@ -54,7 +55,7 @@ func (l *Limiter) Allow(operation, clientIP string) (bool, int64) {
 	matched := make([]bucketKey, 0, 2)
 
 	for _, r := range l.rules {
-		if r.Operation != operation {
+		if r.Operation != operation || r.WindowSeconds <= 0 {
 			continue
 		}
 		win := now / r.WindowSeconds
@@ -62,7 +63,13 @@ func (l *Limiter) Allow(operation, clientIP string) (bool, int64) {
 		if r.Scope == "ip" {
 			ip = clientIP
 		}
-		key := bucketKey{op: operation, scope: r.Scope, ip: ip, win: win}
+		key := bucketKey{
+			op:            operation,
+			scope:         r.Scope,
+			ip:            ip,
+			windowSeconds: r.WindowSeconds,
+			win:           win,
+		}
 		matched = append(matched, key)
 		if l.counts[key] >= r.Requests {
 			resetAt := (win + 1) * r.WindowSeconds
@@ -88,16 +95,9 @@ func (l *Limiter) Allow(operation, clientIP string) (bool, int64) {
 }
 
 func (l *Limiter) gcLocked(now int64) {
-	maxWin := int64(60)
-	for _, r := range l.rules {
-		if r.WindowSeconds > maxWin {
-			maxWin = r.WindowSeconds
-		}
-	}
-	// Delete any bucket whose window ended before now.
+	// Delete every bucket whose fixed UTC window has ended at or before now.
 	for k := range l.counts {
-		// Find matching window size conservatively using maxWin.
-		if (k.win+1)*maxWin < now-maxWin {
+		if (k.win+1)*k.windowSeconds <= now {
 			delete(l.counts, k)
 		}
 	}
