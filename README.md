@@ -22,6 +22,7 @@ internal/
   ratelimit/           In-memory UTC fixed-window rate limiter
   cursor/              HMAC-authenticated opaque query/sync cursors
   storage/             SQLite WAL + sqlc-generated typed queries + 3-state tombstones + peer cursors
+  netutil/             Shared Tor SOCKS5 transport and no-redirect peer HTTP client
   propagation/         Bounded peer propagation (Tor SOCKS5, zero 3xx redirects, jitter, Murm-Pow)
   syncer/              Periodic MIP-06 peer sync recovery via POST /events/sync with cursor persistence
   server/              MIP-03 POST-only HTTP handlers, CORS, 304 ETag, streaming decompression guard

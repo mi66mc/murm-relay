@@ -7,16 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"golang.org/x/net/proxy"
-
 	"github.com/mi66mc/murm-relay/internal/config"
+	"github.com/mi66mc/murm-relay/internal/netutil"
 	"github.com/mi66mc/murm-relay/internal/propagation"
 	"github.com/mi66mc/murm-relay/internal/protocol"
 	"github.com/mi66mc/murm-relay/internal/storage"
@@ -75,31 +73,10 @@ func NewWorker(opts Options) (*Worker, error) {
 			return nil, errors.New("onion_only syncer with peers requires tor_socks5_addr")
 		}
 
-		tr := &http.Transport{
-			DisableCompression: false,
-			MaxIdleConns:       8,
-			IdleConnTimeout:    30 * time.Second,
-		}
-		if opts.Config.TorSOCKS5Addr != "" {
-			dialer, err := proxy.SOCKS5("tcp", opts.Config.TorSOCKS5Addr, nil, proxy.Direct)
-			if err != nil {
-				return nil, fmt.Errorf("init syncer tor socks5 dialer: %w", err)
-			}
-			if cd, ok := dialer.(proxy.ContextDialer); ok {
-				tr.DialContext = cd.DialContext
-			} else {
-				tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-					return dialer.Dial(network, addr)
-				}
-			}
-		}
-		httpClient = &http.Client{
-			Timeout:   20 * time.Second,
-			Transport: tr,
-			// MIP-06 / MIP-09: NEVER follow HTTP 3xx redirects on outbound peer sync.
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+		var err error
+		httpClient, err = netutil.NewPeerHTTPClient(opts.Config.TorSOCKS5Addr, 20*time.Second, 8)
+		if err != nil {
+			return nil, fmt.Errorf("init syncer http client: %w", err)
 		}
 	}
 
@@ -265,7 +242,7 @@ func (w *Worker) SyncPeerOnce(ctx context.Context, peer string) (SyncStats, erro
 			}
 
 			// Local policy checks (valid signed event refused by policy -> skip without wedging cursor).
-			if !w.isKindAccepted(ev.Kind) {
+			if !w.cfg.IsKindAccepted(ev.Kind) {
 				stats.PolicySkip++
 				continue
 			}
@@ -378,13 +355,4 @@ func (w *Worker) fetchSyncPage(ctx context.Context, peerBase string, cur *string
 		return nil, resp.StatusCode, nil, fmt.Errorf("decode sync response: %w", err)
 	}
 	return &syncResp, resp.StatusCode, nil, nil
-}
-
-func (w *Worker) isKindAccepted(kind int64) bool {
-	for _, k := range w.cfg.AcceptedKinds {
-		if k == kind {
-			return true
-		}
-	}
-	return w.cfg.AcceptUnknown
 }

@@ -75,6 +75,24 @@ type KindPolicyOverride struct {
 	HasMaxRetention     bool   `json:"-"`
 }
 
+// UnmarshalJSON tracks explicit presence of retention_seconds and max_retention_seconds
+// so an explicit JSON null correctly overrides a non-null default with infinite retention.
+func (o *KindPolicyOverride) UnmarshalJSON(data []byte) error {
+	type alias KindPolicyOverride
+	var dec alias
+	if err := json.Unmarshal(data, &dec); err != nil {
+		return err
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*o = KindPolicyOverride(dec)
+	_, o.HasRetention = raw["retention_seconds"]
+	_, o.HasMaxRetention = raw["max_retention_seconds"]
+	return nil
+}
+
 type RateLimitRule struct {
 	Operation     string `json:"operation"`
 	Scope         string `json:"scope"`

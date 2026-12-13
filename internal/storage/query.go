@@ -68,7 +68,7 @@ func (s *Store) QueryEvents(req *protocol.QueryRequest, opts QueryOptions, codec
 			boundCreatedAt = row.createdAt
 			boundID = row.id
 
-			ev, err := protocol.ParseAndVerifyEvent(row.raw, opts.MaxJSONDepth)
+			ev, err := protocol.ParseStoredEvent(row.raw, opts.MaxJSONDepth)
 			if err != nil {
 				continue
 			}

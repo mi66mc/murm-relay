@@ -7,15 +7,13 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"golang.org/x/net/proxy"
-
+	"github.com/mi66mc/murm-relay/internal/netutil"
 	"github.com/mi66mc/murm-relay/internal/protocol"
 )
 
@@ -43,43 +41,22 @@ type Options struct {
 // - optional random delay jitter (MIP-09 timing correlation defense)
 // - optional Murm-Pow challenge solving on 422 pow_required (MIP-03)
 type Worker struct {
-	opts       Options
-	client     *http.Client
-	queue      chan Job
-	seenMu     sync.Mutex
-	seenUntil  map[string]int64
-	stopCh     chan struct{}
-	wg         sync.WaitGroup
+	opts      Options
+	client    *http.Client
+	queue     chan Job
+	seenMu    sync.Mutex
+	seenUntil map[string]int64
+	stopCh    chan struct{}
+	wg        sync.WaitGroup
 }
 
 func NewWorker(opts Options) (*Worker, error) {
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
-		tr := &http.Transport{
-			DisableCompression: false,
-			MaxIdleConns:       16,
-			IdleConnTimeout:    30 * time.Second,
-		}
-		if opts.TorSOCKS5Addr != "" {
-			dialer, err := proxy.SOCKS5("tcp", opts.TorSOCKS5Addr, nil, proxy.Direct)
-			if err != nil {
-				return nil, err
-			}
-			if cd, ok := dialer.(proxy.ContextDialer); ok {
-				tr.DialContext = cd.DialContext
-			} else {
-				tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-					return dialer.Dial(network, addr)
-				}
-			}
-		}
-		httpClient = &http.Client{
-			Timeout:   15 * time.Second,
-			Transport: tr,
-			// MIP-06 / MIP-09: NEVER follow HTTP 3xx redirects during automatic propagation.
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+		var err error
+		httpClient, err = netutil.NewPeerHTTPClient(opts.TorSOCKS5Addr, 15*time.Second, 16)
+		if err != nil {
+			return nil, err
 		}
 	}
 

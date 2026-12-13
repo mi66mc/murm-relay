@@ -18,11 +18,11 @@ type bucketKey struct {
 // Limiter implements MIP-03 UTC-aligned fixed-window rate limits strictly in RAM
 // (zero IP logs persisted to disk per MIP-09 operator hygiene).
 type Limiter struct {
-	mu      sync.Mutex
-	rules   []protocol.RateLimitRule
-	counts  map[bucketKey]int64
-	lastGC  int64
-	nowFn   func() time.Time
+	mu     sync.Mutex
+	rules  []protocol.RateLimitRule
+	counts map[bucketKey]int64
+	lastGC int64
+	nowFn  func() time.Time
 }
 
 func New(rules []protocol.RateLimitRule) *Limiter {

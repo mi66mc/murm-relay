@@ -146,15 +146,6 @@ func LoadFile(path string) (Config, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return cfg, fmt.Errorf("parse config: %w", err)
 	}
-	// Mark override retention presence accurately from raw JSON if overrides were supplied.
-	for i := range cfg.KindPolicies.Overrides {
-		if cfg.KindPolicies.Overrides[i].RetentionSeconds != nil {
-			cfg.KindPolicies.Overrides[i].HasRetention = true
-		}
-		if cfg.KindPolicies.Overrides[i].MaxRetentionSeconds != nil {
-			cfg.KindPolicies.Overrides[i].HasMaxRetention = true
-		}
-	}
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
 	}
@@ -277,6 +268,17 @@ func validateKindPolicy(p protocol.KindPolicy) error {
 		return errors.New("max_retention_seconds cannot be smaller than retention_seconds")
 	}
 	return nil
+}
+
+// IsKindAccepted reports whether kind is admitted under local accepted_kinds
+// or accept_unknown_kinds policy.
+func (c *Config) IsKindAccepted(kind int64) bool {
+	for _, k := range c.AcceptedKinds {
+		if k == kind {
+			return true
+		}
+	}
+	return c.AcceptUnknown
 }
 
 // EffectiveKindPolicy resolves global + default + override policy for a kind.

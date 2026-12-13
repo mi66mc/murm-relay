@@ -69,6 +69,59 @@ func ParseAndVerifyEvent(raw []byte, maxDepth int) (*Event, error) {
 	return ValidateAndVerifyEventValue(val)
 }
 
+// ParseStoredEvent parses an already-verified canonical event loaded from trusted
+// local storage without re-running JCS canonicalization, SHA-256, or Ed25519
+// verification on every read (prevents CPU amplification on query/sync scans).
+func ParseStoredEvent(raw []byte, maxDepth int) (*Event, error) {
+	val, err := ParseStrictJSON(raw, maxDepth)
+	if err != nil {
+		return nil, err
+	}
+	obj, ok := val.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%w: stored event must be a JSON object", ErrInvalidEvent)
+	}
+	version, ok := obj["version"].(int64)
+	if !ok {
+		return nil, fmt.Errorf("%w: missing stored version", ErrInvalidEvent)
+	}
+	idStr, ok := obj["id"].(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: missing stored id", ErrInvalidEvent)
+	}
+	signerStr, ok := obj["signer"].(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: missing stored signer", ErrInvalidEvent)
+	}
+	createdAt, ok := obj["created_at"].(int64)
+	if !ok {
+		return nil, fmt.Errorf("%w: missing stored created_at", ErrInvalidEvent)
+	}
+	kind, ok := obj["kind"].(int64)
+	if !ok {
+		return nil, fmt.Errorf("%w: missing stored kind", ErrInvalidEvent)
+	}
+	header, ok := obj["header"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%w: missing stored header", ErrInvalidEvent)
+	}
+	sigStr, ok := obj["signature"].(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: missing stored signature", ErrInvalidEvent)
+	}
+	return &Event{
+		Version:   version,
+		ID:        idStr,
+		Signer:    signerStr,
+		CreatedAt: createdAt,
+		Kind:      kind,
+		Header:    header,
+		Content:   obj["content"],
+		Signature: sigStr,
+		Canonical: raw,
+	}, nil
+}
+
 // ValidateAndVerifyEventValue validates a strict-JSON value as a MIP-01/MIP-02 event.
 func ValidateAndVerifyEventValue(val any) (*Event, error) {
 	obj, ok := val.(map[string]any)

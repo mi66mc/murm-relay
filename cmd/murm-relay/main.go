@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -98,7 +99,10 @@ func main() {
 
 	// Background maintenance: retention/tombstone sweep (60s) and stateless PoW secret rotation (30m).
 	maintStop := make(chan struct{})
+	var maintWG sync.WaitGroup
+	maintWG.Add(1)
 	go func() {
+		defer maintWG.Done()
 		sweepTicker := time.NewTicker(60 * time.Second)
 		powTicker := time.NewTicker(30 * time.Minute)
 		defer sweepTicker.Stop()
@@ -114,7 +118,10 @@ func main() {
 			}
 		}
 	}()
-	defer close(maintStop)
+	defer func() {
+		close(maintStop)
+		maintWG.Wait()
+	}()
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -179,20 +186,11 @@ func runImportBundle(cfg config.Config, store *storage.Store, path string) error
 	now := time.Now().Unix()
 	var admitted, alreadyStored, skipped int
 
-	isAccepted := func(kind int64) bool {
-		for _, k := range cfg.AcceptedKinds {
-			if k == kind {
-				return true
-			}
-		}
-		return cfg.AcceptUnknown
-	}
-
 	res, err := protocol.ReadBundle(in, protocol.BundleOptions{
 		MaxLineBytes: int(cfg.Limits.EventBytes),
 		MaxJSONDepth: int(cfg.Limits.JSONDepth),
 	}, func(ev *protocol.Event) error {
-		if !isAccepted(ev.Kind) {
+		if !cfg.IsKindAccepted(ev.Kind) {
 			skipped++
 			return nil
 		}

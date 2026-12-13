@@ -201,7 +201,7 @@ func (s *RelayServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Kind acceptance and semantic validation.
-	if !s.isKindAccepted(ev.Kind) {
+	if !s.cfg.IsKindAccepted(ev.Kind) {
 		writeProblem(w, http.StatusUnprocessableEntity, "unsupported_kind", "Unsupported kind",
 			fmt.Sprintf("Kind %d is not accepted by local policy.", ev.Kind), "/kind")
 		return
@@ -614,15 +614,6 @@ func (s *RelayServer) validateQueryLimitsAndCaps(w http.ResponseWriter, filters 
 		}
 	}
 	return true
-}
-
-func (s *RelayServer) isKindAccepted(kind int64) bool {
-	for _, k := range s.cfg.AcceptedKinds {
-		if k == kind {
-			return true
-		}
-	}
-	return s.cfg.AcceptUnknown
 }
 
 func (s *RelayServer) isCurrentKind(kind int64) bool {

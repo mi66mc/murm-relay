@@ -23,17 +23,18 @@ var (
 // challenges kept strictly in RAM (zero per-challenge state, MIP-03 & MIP-09).
 //
 // Token binary layout (33 bytes -> 44 base64url chars, matching [A-Za-z0-9._~-]+):
-//   [0..8)   expires_at (uint64 big-endian Unix seconds)
-//   [8]      required_bits (uint8)
-//   [9..17)  random salt (8 bytes)
-//   [17..33) truncated HMAC-SHA256 (16 bytes) over bytes[0..17)
+//
+//	[0..8)   expires_at (uint64 big-endian Unix seconds)
+//	[8]      required_bits (uint8)
+//	[9..17)  random salt (8 bytes)
+//	[17..33) truncated HMAC-SHA256 (16 bytes) over bytes[0..17)
 type ChallengeIssuer struct {
-	mu          sync.RWMutex
-	currSecret  [32]byte
-	prevSecret  [32]byte
-	hasPrev     bool
-	ttlSeconds  int64
-	nowFn       func() time.Time
+	mu         sync.RWMutex
+	currSecret [32]byte
+	prevSecret [32]byte
+	hasPrev    bool
+	ttlSeconds int64
+	nowFn      func() time.Time
 }
 
 func NewChallengeIssuer(ttlSeconds int64) *ChallengeIssuer {

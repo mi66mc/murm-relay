@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -45,5 +47,36 @@ func TestConfigInvariants(t *testing.T) {
 		if r.Scope == "ip" {
 			t.Fatalf("scope=ip rule must not be active in onion_only mode: %+v", r)
 		}
+	}
+}
+
+func TestKindPolicyExplicitNullRetentionOverride(t *testing.T) {
+	cfgFile := filepath.Join(t.TempDir(), "relay.json")
+	raw := `{
+  "kind_policies": {
+    "default": {
+      "event_bytes": 65536,
+      "retention_seconds": 3600,
+      "max_retention_seconds": 7200
+    },
+    "overrides": [
+      {
+        "kind": 1,
+        "retention_seconds": null,
+        "max_retention_seconds": null
+      }
+    ]
+  }
+}`
+	if err := os.WriteFile(cfgFile, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFile(cfgFile)
+	if err != nil {
+		t.Fatalf("LoadFile failed: %v", err)
+	}
+	eff := cfg.EffectiveKindPolicy(1)
+	if eff.RetentionSeconds != nil || eff.MaxRetentionSeconds != nil {
+		t.Fatalf("expected explicit null retention overrides to yield nil, got ret=%v max=%v", eff.RetentionSeconds, eff.MaxRetentionSeconds)
 	}
 }

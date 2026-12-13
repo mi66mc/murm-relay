@@ -61,7 +61,7 @@ func (s *Store) SyncEvents(req *protocol.SyncRequest, opts SyncOptions, codec *c
 				continue
 			}
 
-			ev, err := protocol.ParseAndVerifyEvent(row.RawJson, opts.MaxJSONDepth)
+			ev, err := protocol.ParseStoredEvent(row.RawJson, opts.MaxJSONDepth)
 			if err != nil {
 				lastSeq = row.AdmissionSeq
 				continue

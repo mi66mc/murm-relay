@@ -1,20 +1,16 @@
 package bridge
 
 import (
-	"context"
 	"crypto/subtle"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"strings"
-	"time"
 
-	"golang.org/x/net/proxy"
-
+	"github.com/mi66mc/murm-relay/internal/netutil"
 	"github.com/mi66mc/murm-relay/internal/protocol"
 )
 
@@ -54,22 +50,9 @@ func New(opts Options) (*StealthBridge, error) {
 		return nil, errors.New(".onion upstream requires TorSOCKS5Addr")
 	}
 
-	tr := &http.Transport{
-		MaxIdleConns:    16,
-		IdleConnTimeout: 30 * time.Second,
-	}
-	if opts.TorSOCKS5Addr != "" {
-		dialer, err := proxy.SOCKS5("tcp", opts.TorSOCKS5Addr, nil, proxy.Direct)
-		if err != nil {
-			return nil, fmt.Errorf("init tor socks5 dialer: %w", err)
-		}
-		if cd, ok := dialer.(proxy.ContextDialer); ok {
-			tr.DialContext = cd.DialContext
-		} else {
-			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return dialer.Dial(network, addr)
-			}
-		}
+	tr, err := netutil.NewTransport(opts.TorSOCKS5Addr, 16)
+	if err != nil {
+		return nil, err
 	}
 
 	prefix := "/" + opts.Secret
