@@ -17,28 +17,37 @@ const (
 	NetworkModeOHTTP     = "ohttp"
 )
 
+// SyncRecoveryConfig controls periodic MIP-06 peer catch-up via POST /events/sync.
+type SyncRecoveryConfig struct {
+	Enabled          bool  `json:"enabled"`
+	IntervalSeconds  int64 `json:"interval_seconds"`
+	BatchLimit       int64 `json:"batch_limit"`
+	MaxPagesPerCycle int   `json:"max_pages_per_cycle"`
+}
+
 // Config holds the full relay runtime configuration.
 type Config struct {
-	ListenAddr       string                          `json:"listen_addr"`
-	DBPath           string                          `json:"db_path"`
-	RelayID          string                          `json:"relay_id"`
-	NetworkMode      string                          `json:"network_mode"`       // "clearnet" | "onion_only" | "ohttp"
-	TorSOCKS5Addr    string                          `json:"tor_socks5_addr"`    // required for outbound peers in onion_only mode
-	TrustProxyHeader bool                            `json:"trust_proxy_header"` // only when behind trusted reverse proxy in clearnet
-	MaxStorageBytes  int64                           `json:"max_storage_bytes"`
-	AcceptedKinds    []int64                         `json:"accepted_kinds"`
-	AcceptUnknown    bool                            `json:"accept_unknown_kinds"`
-	Limits           protocol.Limits                 `json:"limits"`
-	KindPolicies     protocol.KindPolicies           `json:"kind_policies"`
-	RateLimits       []protocol.RateLimitRule        `json:"rate_limits"`
-	Pow              protocol.PowPolicy              `json:"pow"`
-	CurrentPowBits   int                             `json:"current_pow_bits"`
-	PowChallengeTTL  int64                           `json:"pow_challenge_ttl_seconds"`
-	Policies         protocol.Policies               `json:"policies"`
-	Propagation      protocol.PropagationPolicy      `json:"propagation"`
-	Peers            []string                        `json:"peers"`
-	MaxOutboundPow   int                             `json:"max_outbound_pow_bits"`
-	PropagationJitterMs int                          `json:"propagation_jitter_ms"`
+	ListenAddr          string                     `json:"listen_addr"`
+	DBPath              string                     `json:"db_path"`
+	RelayID             string                     `json:"relay_id"`
+	NetworkMode         string                     `json:"network_mode"`       // "clearnet" | "onion_only" | "ohttp"
+	TorSOCKS5Addr       string                     `json:"tor_socks5_addr"`    // required for outbound peers in onion_only mode
+	TrustProxyHeader    bool                       `json:"trust_proxy_header"` // only when behind trusted reverse proxy in clearnet
+	MaxStorageBytes     int64                      `json:"max_storage_bytes"`
+	AcceptedKinds       []int64                    `json:"accepted_kinds"`
+	AcceptUnknown       bool                       `json:"accept_unknown_kinds"`
+	Limits              protocol.Limits            `json:"limits"`
+	KindPolicies        protocol.KindPolicies      `json:"kind_policies"`
+	RateLimits          []protocol.RateLimitRule   `json:"rate_limits"`
+	Pow                 protocol.PowPolicy         `json:"pow"`
+	CurrentPowBits      int                        `json:"current_pow_bits"`
+	PowChallengeTTL     int64                      `json:"pow_challenge_ttl_seconds"`
+	Policies            protocol.Policies          `json:"policies"`
+	Propagation         protocol.PropagationPolicy `json:"propagation"`
+	SyncRecovery        SyncRecoveryConfig         `json:"sync_recovery"`
+	Peers               []string                   `json:"peers"`
+	MaxOutboundPow      int                        `json:"max_outbound_pow_bits"`
+	PropagationJitterMs int                        `json:"propagation_jitter_ms"`
 }
 
 // DefaultConfig returns a hardened publications-test-v1 configuration matching MIP-03.
@@ -114,6 +123,12 @@ func DefaultConfig() Config {
 			MaxAgeSeconds: 3600,
 			QueueEvents:   1000,
 			SeenSeconds:   86400,
+		},
+		SyncRecovery: SyncRecoveryConfig{
+			Enabled:          true,
+			IntervalSeconds:  60,
+			BatchLimit:       100,
+			MaxPagesPerCycle: 16,
 		},
 		MaxOutboundPow:      16,
 		PropagationJitterMs: 0,
@@ -205,8 +220,18 @@ func (c *Config) Validate() error {
 		c.PowChallengeTTL = 120
 	}
 
+	if c.SyncRecovery.IntervalSeconds <= 0 {
+		c.SyncRecovery.IntervalSeconds = 60
+	}
+	if c.SyncRecovery.BatchLimit <= 0 {
+		c.SyncRecovery.BatchLimit = 100
+	}
+	if c.SyncRecovery.MaxPagesPerCycle <= 0 {
+		c.SyncRecovery.MaxPagesPerCycle = 16
+	}
+
 	// MIP-06 / MIP-09: onion_only mode MUST route 100% of outbound peer traffic through Tor.
-	if c.NetworkMode == NetworkModeOnionOnly && c.Propagation.Enabled && len(c.Peers) > 0 {
+	if c.NetworkMode == NetworkModeOnionOnly && (c.Propagation.Enabled || c.SyncRecovery.Enabled) && len(c.Peers) > 0 {
 		if strings.TrimSpace(c.TorSOCKS5Addr) == "" {
 			return errors.New("onion_only mode with peers requires tor_socks5_addr (no direct clearnet outbound allowed)")
 		}

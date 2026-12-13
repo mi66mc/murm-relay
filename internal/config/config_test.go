@@ -26,6 +26,16 @@ func TestConfigInvariants(t *testing.T) {
 		t.Fatalf("expected tor_socks5_addr requirement error, got %v", err)
 	}
 
+	// onion_only with peers but no tor_socks5_addr -> must fail even if only sync_recovery is enabled.
+	onionSyncOnly := DefaultConfig()
+	onionSyncOnly.NetworkMode = NetworkModeOnionOnly
+	onionSyncOnly.Propagation.Enabled = false
+	onionSyncOnly.SyncRecovery.Enabled = true
+	onionSyncOnly.Peers = []string{"http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:8080"}
+	if err := onionSyncOnly.Validate(); err == nil || !strings.Contains(err.Error(), "tor_socks5_addr") {
+		t.Fatalf("expected tor_socks5_addr requirement error for sync_recovery, got %v", err)
+	}
+
 	// onion_only filters out scope="ip" rate limits automatically.
 	onion.TorSOCKS5Addr = "127.0.0.1:9050"
 	if err := onion.Validate(); err != nil {

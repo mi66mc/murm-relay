@@ -114,17 +114,17 @@ type PublishResponse struct {
 }
 
 type HeaderCondition struct {
-	Path  string
-	Op    string
-	Value any
+	Path  string `json:"path"`
+	Op    string `json:"op"`
+	Value any    `json:"value"`
 }
 
 type Filter struct {
-	Kinds   []int64
-	Signers []string
-	Since   *int64
-	Until   *int64
-	Header  []HeaderCondition
+	Kinds   []int64           `json:"kinds,omitempty"`
+	Signers []string          `json:"signers,omitempty"`
+	Since   *int64            `json:"since,omitempty"`
+	Until   *int64            `json:"until,omitempty"`
+	Header  []HeaderCondition `json:"header,omitempty"`
 }
 
 type QueryRequest struct {
