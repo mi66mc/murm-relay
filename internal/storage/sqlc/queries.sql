@@ -170,3 +170,19 @@ FROM events
 WHERE admission_seq > ?
 ORDER BY admission_seq ASC
 LIMIT ?;
+
+-- name: GetPeerSyncCursor :one
+SELECT cursor
+FROM peer_sync_cursors
+WHERE peer_url = ?;
+
+-- name: UpsertPeerSyncCursor :exec
+INSERT INTO peer_sync_cursors (peer_url, cursor, updated_at)
+VALUES (?, ?, ?)
+ON CONFLICT(peer_url) DO UPDATE SET
+	cursor = excluded.cursor,
+	updated_at = excluded.updated_at;
+
+-- name: DeletePeerSyncCursor :exec
+DELETE FROM peer_sync_cursors
+WHERE peer_url = ?;

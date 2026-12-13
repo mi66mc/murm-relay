@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
@@ -264,5 +265,71 @@ func TestSyncAdmissionOrderFindsLateOldEvent(t *testing.T) {
 	}, codec)
 	if err != nil || len(s2.Events) != 1 {
 		t.Fatalf("sync missed late old event: %+v err=%v", s2, err)
+	}
+}
+
+func TestPeerSyncCursorsAndExportBundle(t *testing.T) {
+	now := time.Unix(1720000000, 0)
+	st, err := Open(Options{
+		Path:                        ":memory:",
+		MaxStorageBytes:             10 * 1024 * 1024,
+		MaxPublicationStates:        100,
+		PublicationTombstoneSeconds: 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	st.SetClock(func() time.Time { return now })
+
+	peer := "http://examplepeer.onion"
+	if cur, ok, err := st.GetPeerSyncCursor(peer); err != nil || ok || cur != "" {
+		t.Fatalf("expected missing cursor, got cur=%q ok=%v err=%v", cur, ok, err)
+	}
+	if err := st.UpsertPeerSyncCursor(peer, "tok-1"); err != nil {
+		t.Fatalf("upsert 1: %v", err)
+	}
+	if cur, ok, err := st.GetPeerSyncCursor(peer); err != nil || !ok || cur != "tok-1" {
+		t.Fatalf("expected tok-1, got cur=%q ok=%v err=%v", cur, ok, err)
+	}
+	if err := st.UpsertPeerSyncCursor(peer, "tok-2"); err != nil {
+		t.Fatalf("upsert 2: %v", err)
+	}
+	if cur, ok, err := st.GetPeerSyncCursor(peer); err != nil || !ok || cur != "tok-2" {
+		t.Fatalf("expected tok-2, got cur=%q ok=%v err=%v", cur, ok, err)
+	}
+	if err := st.DeletePeerSyncCursor(peer); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if _, ok, err := st.GetPeerSyncCursor(peer); err != nil || ok {
+		t.Fatalf("expected deleted cursor, got ok=%v err=%v", ok, err)
+	}
+
+	// Test ExportBundle skips expired events and emits valid .murm NDJSON lines.
+	_, priv, _ := ed25519.GenerateKey(nil)
+	retShort := int64(30)
+	retLong := int64(600)
+	ev1, pm1 := mustPubEvent(t, priv, "expiring", 1, "published", 1720000000, "short")
+	ev2, pm2 := mustPubEvent(t, priv, "active", 1, "published", 1720000001, "long")
+	_, _ = st.AdmitEvent(ev1, pm1, protocol.KindPolicy{EventBytes: 65536, RetentionSeconds: &retShort, MaxRetentionSeconds: &retShort})
+	_, _ = st.AdmitEvent(ev2, pm2, protocol.KindPolicy{EventBytes: 65536, RetentionSeconds: &retLong, MaxRetentionSeconds: &retLong})
+
+	now = now.Add(40 * time.Second)
+	var buf bytes.Buffer
+	n, err := st.ExportBundle(&buf, 32)
+	if err != nil {
+		t.Fatalf("ExportBundle: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("expected 1 exported servable event, got %d", n)
+	}
+
+	var parsed []*protocol.Event
+	res, err := protocol.ReadBundle(&buf, protocol.BundleOptions{MaxJSONDepth: 32}, func(ev *protocol.Event) error {
+		parsed = append(parsed, ev)
+		return nil
+	})
+	if err != nil || res.Valid != 1 || len(res.Errors) != 0 || len(parsed) != 1 || parsed[0].ID != ev2.ID {
+		t.Fatalf("exported bundle verification failed: res=%+v parsed=%d err=%v", res, len(parsed), err)
 	}
 }

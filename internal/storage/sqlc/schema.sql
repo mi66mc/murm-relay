@@ -49,3 +49,9 @@ CREATE INDEX IF NOT EXISTS idx_pub_states_current_keyset
 
 CREATE INDEX IF NOT EXISTS idx_pub_states_orphans
 	ON publication_states (win_servable, lower_retained_count, updated_at ASC);
+
+CREATE TABLE IF NOT EXISTS peer_sync_cursors (
+	peer_url TEXT PRIMARY KEY,
+	cursor TEXT NOT NULL,
+	updated_at INTEGER NOT NULL
+);

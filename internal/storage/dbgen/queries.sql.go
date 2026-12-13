@@ -100,6 +100,16 @@ func (q *Queries) DeleteExpiredOrphanTombstones(ctx context.Context, tombstoneEx
 	return err
 }
 
+const deletePeerSyncCursor = `-- name: DeletePeerSyncCursor :exec
+DELETE FROM peer_sync_cursors
+WHERE peer_url = ?
+`
+
+func (q *Queries) DeletePeerSyncCursor(ctx context.Context, peerUrl string) error {
+	_, err := q.db.ExecContext(ctx, deletePeerSyncCursor, peerUrl)
+	return err
+}
+
 const deletePublicationState = `-- name: DeletePublicationState :exec
 DELETE FROM publication_states
 WHERE signer = ? AND kind = ? AND publication = ?
@@ -146,6 +156,19 @@ func (q *Queries) GetOldestOrphanTombstone(ctx context.Context) (GetOldestOrphan
 	var i GetOldestOrphanTombstoneRow
 	err := row.Scan(&i.Signer, &i.Kind, &i.Publication)
 	return i, err
+}
+
+const getPeerSyncCursor = `-- name: GetPeerSyncCursor :one
+SELECT cursor
+FROM peer_sync_cursors
+WHERE peer_url = ?
+`
+
+func (q *Queries) GetPeerSyncCursor(ctx context.Context, peerUrl string) (string, error) {
+	row := q.db.QueryRowContext(ctx, getPeerSyncCursor, peerUrl)
+	var cursor string
+	err := row.Scan(&cursor)
+	return cursor, err
 }
 
 const getPublicationState = `-- name: GetPublicationState :one
@@ -756,5 +779,24 @@ func (q *Queries) UpdatePublicationStateWinner(ctx context.Context, arg UpdatePu
 		arg.Kind,
 		arg.Publication,
 	)
+	return err
+}
+
+const upsertPeerSyncCursor = `-- name: UpsertPeerSyncCursor :exec
+INSERT INTO peer_sync_cursors (peer_url, cursor, updated_at)
+VALUES (?, ?, ?)
+ON CONFLICT(peer_url) DO UPDATE SET
+	cursor = excluded.cursor,
+	updated_at = excluded.updated_at
+`
+
+type UpsertPeerSyncCursorParams struct {
+	PeerUrl   string
+	Cursor    string
+	UpdatedAt int64
+}
+
+func (q *Queries) UpsertPeerSyncCursor(ctx context.Context, arg UpsertPeerSyncCursorParams) error {
+	_, err := q.db.ExecContext(ctx, upsertPeerSyncCursor, arg.PeerUrl, arg.Cursor, arg.UpdatedAt)
 	return err
 }

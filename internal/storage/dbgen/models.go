@@ -29,6 +29,12 @@ type Meta struct {
 	Value string
 }
 
+type PeerSyncCursor struct {
+	PeerUrl   string
+	Cursor    string
+	UpdatedAt int64
+}
+
 type PublicationState struct {
 	Signer             string
 	Kind               int64
