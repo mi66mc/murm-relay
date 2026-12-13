@@ -1,0 +1,17 @@
+# Binaries
+/murm-relay
+/murm-relay.exe
+/murm-bridge
+/murm-bridge.exe
+*.exe
+*.test
+*.out
+
+# Local relay data
+.murm-data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
