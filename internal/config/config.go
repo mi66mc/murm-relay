@@ -33,6 +33,7 @@ type Config struct {
 	NetworkMode         string                     `json:"network_mode"`       // "clearnet" | "onion_only" | "ohttp"
 	TorSOCKS5Addr       string                     `json:"tor_socks5_addr"`    // required for outbound peers in onion_only mode
 	TrustProxyHeader    bool                       `json:"trust_proxy_header"` // only when behind trusted reverse proxy in clearnet
+	CORSAllowedOrigins  []string                   `json:"cors_allowed_origins,omitempty"`
 	MaxStorageBytes     int64                      `json:"max_storage_bytes"`
 	AcceptedKinds       []int64                    `json:"accepted_kinds"`
 	AcceptUnknown       bool                       `json:"accept_unknown_kinds"`

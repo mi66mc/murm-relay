@@ -62,8 +62,57 @@ func (s *RelayServer) SetCurrentPowBits(bits int) {
 	s.powBits.Store(int32(bits))
 }
 
+// RotatePoWSecret rotates the stateless HMAC-SHA256 PoW challenge secret while
+// retaining the previous secret for one rotation window so in-flight challenges succeed.
+func (s *RelayServer) RotatePoWSecret() {
+	s.challenges.RotateSecret()
+}
+
 func (s *RelayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.handleCORS(w, r) {
+		return
+	}
 	s.mux.ServeHTTP(w, r)
+}
+
+func (s *RelayServer) handleCORS(w http.ResponseWriter, r *http.Request) bool {
+	if len(s.cfg.CORSAllowedOrigins) == 0 {
+		return false
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return false
+	}
+
+	allowOrigin := ""
+	for _, allowed := range s.cfg.CORSAllowedOrigins {
+		if allowed == "*" {
+			allowOrigin = "*"
+			break
+		}
+		if allowed == origin {
+			allowOrigin = origin
+			break
+		}
+	}
+	if allowOrigin == "" {
+		return false
+	}
+
+	w.Header().Set("Access-Control-Allow-Origin", allowOrigin)
+	if allowOrigin != "*" {
+		w.Header().Add("Vary", "Origin")
+	}
+	w.Header().Set("Access-Control-Expose-Headers", "Location, Retry-After, ETag")
+
+	if r.Method == http.MethodOptions {
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Murm-Pow")
+		w.Header().Set("Access-Control-Max-Age", "600")
+		w.WriteHeader(http.StatusNoContent)
+		return true
+	}
+	return false
 }
 
 func (s *RelayServer) registerRoutes() {
@@ -299,8 +348,8 @@ func (s *RelayServer) handleEventByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("ETag", `"`+id+`"`)
+	etag := `"` + id + `"`
+	w.Header().Set("ETag", etag)
 	if retainUntil != nil {
 		rem := *retainUntil - s.nowFn().Unix()
 		if rem < 0 {
@@ -313,8 +362,33 @@ func (s *RelayServer) handleEventByID(w http.ResponseWriter, r *http.Request) {
 	} else {
 		w.Header().Set("Cache-Control", "public, max-age=3600, immutable")
 	}
+
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
+}
+
+func etagMatches(headerVal, etag string) bool {
+	if strings.TrimSpace(headerVal) == "" {
+		return false
+	}
+	for _, part := range strings.Split(headerVal, ",") {
+		cand := strings.TrimSpace(part)
+		if cand == "*" {
+			return true
+		}
+		// RFC 9110 §13.1.2: If-None-Match uses weak comparison.
+		cand = strings.TrimPrefix(cand, "W/")
+		if cand == etag {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *RelayServer) handleQuery(w http.ResponseWriter, r *http.Request) {
