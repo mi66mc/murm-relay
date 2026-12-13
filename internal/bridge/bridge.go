@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -22,7 +23,8 @@ type Options struct {
 	Secret        string       // >= 22 chars (~128+ bits entropy) in [A-Za-z0-9._~-]
 	UpstreamURL   string       // e.g. http://<56-char>.onion:8080
 	TorSOCKS5Addr string       // e.g. 127.0.0.1:9050 (required for .onion upstreams)
-	DecoyHandler  http.Handler // optional custom decoy; defaults to innocuous static HTML
+	DecoyDir      string       // optional directory served as a static decoy site when DecoyHandler is nil
+	DecoyHandler  http.Handler // optional custom decoy; overrides DecoyDir and built-in HTML
 }
 
 // StealthBridge sits on a disposable clearnet domain/CDN, serves an innocuous
@@ -104,6 +106,16 @@ func New(opts Options) (*StealthBridge, error) {
 	}
 
 	decoy := opts.DecoyHandler
+	if decoy == nil && strings.TrimSpace(opts.DecoyDir) != "" {
+		info, err := os.Stat(opts.DecoyDir)
+		if err != nil {
+			return nil, fmt.Errorf("invalid decoy dir %q: %w", opts.DecoyDir, err)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("decoy path %q is not a directory", opts.DecoyDir)
+		}
+		decoy = http.FileServer(http.Dir(opts.DecoyDir))
+	}
 	if decoy == nil {
 		decoy = http.HandlerFunc(defaultDecoy)
 	}

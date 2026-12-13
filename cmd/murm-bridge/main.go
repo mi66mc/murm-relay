@@ -21,6 +21,7 @@ func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:8443", "Listen address (put HTTPS/TLS or CDN in front)")
 	upstream := flag.String("upstream", os.Getenv("MURM_UPSTREAM_URL"), "Upstream .onion or relay URL")
 	torSocks := flag.String("tor-socks5", os.Getenv("MURM_TOR_SOCKS5"), "Tor SOCKS5 address (e.g. 127.0.0.1:9050)")
+	decoyDir := flag.String("decoy-dir", os.Getenv("MURM_DECOY_DIR"), "Optional directory serving a static decoy site on unprefixed routes")
 	flag.Parse()
 
 	secret := os.Getenv("MURM_BRIDGE_SECRET")
@@ -35,6 +36,7 @@ func main() {
 		Secret:        secret,
 		UpstreamURL:   *upstream,
 		TorSOCKS5Addr: *torSocks,
+		DecoyDir:      *decoyDir,
 	})
 	if err != nil {
 		log.Fatalf("init stealth bridge: %v", err)

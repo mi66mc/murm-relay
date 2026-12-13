@@ -5,6 +5,8 @@ import (
 	"crypto/ed25519"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -116,5 +118,79 @@ func TestStealthBridgeBlocksActiveProbesAndForwardsValidTraffic(t *testing.T) {
 	wantLoc := "/" + secret + "/events/" + ev.ID
 	if recPost.Header().Get("Location") != wantLoc {
 		t.Fatalf("Location mismatch: got %q want %q", recPost.Header().Get("Location"), wantLoc)
+	}
+}
+
+func TestStealthBridgeDecoyDirAndRedirectPassThrough(t *testing.T) {
+	const secret = "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4"
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/info":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"protocol":"murm"}`))
+		case "/redir":
+			w.Header().Set("Location", "/events/abc")
+			w.WriteHeader(http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	// Missing decoy dir must fail cleanly at startup.
+	if _, err := New(Options{
+		Secret:      secret,
+		UpstreamURL: upstream.URL,
+		DecoyDir:    filepath.Join(t.TempDir(), "does-not-exist"),
+	}); err == nil {
+		t.Fatal("expected error for non-existent DecoyDir")
+	}
+
+	// Real static decoy directory.
+	decoyDir := t.TempDir()
+	const decoyHTML = "<!doctype html><html><body><h1>Static Decoy Blog</h1></body></html>"
+	if err := os.WriteFile(filepath.Join(decoyDir, "index.html"), []byte(decoyHTML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	br, err := New(Options{
+		Secret:      secret,
+		UpstreamURL: upstream.URL,
+		DecoyDir:    decoyDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unprefixed "/" serves custom static decoy site.
+	recHome := httptest.NewRecorder()
+	br.ServeHTTP(recHome, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recHome.Code != http.StatusOK || !strings.Contains(recHome.Body.String(), "Static Decoy Blog") {
+		t.Fatalf("expected custom decoy HTML on /, got %d %q", recHome.Code, recHome.Body.String())
+	}
+
+	// 2. Unprefixed "/info" returns plain 404 without Murm fingerprint.
+	recProbe := httptest.NewRecorder()
+	br.ServeHTTP(recProbe, httptest.NewRequest(http.MethodGet, "/info", nil))
+	if recProbe.Code != http.StatusNotFound || strings.Contains(recProbe.Body.String(), "murm") {
+		t.Fatalf("expected clean 404 on /info probe, got %d %q", recProbe.Code, recProbe.Body.String())
+	}
+
+	// 3. Prefixed "/<secret>/info" still reaches upstream.
+	recValid := httptest.NewRecorder()
+	br.ServeHTTP(recValid, httptest.NewRequest(http.MethodGet, "/"+secret+"/info", nil))
+	if recValid.Code != http.StatusOK || !strings.Contains(recValid.Body.String(), `"protocol":"murm"`) {
+		t.Fatalf("expected prefixed /info to reach upstream, got %d %q", recValid.Code, recValid.Body.String())
+	}
+
+	// 4. Upstream 302 redirect is NOT auto-followed by the bridge and preserves the prefix in Location.
+	recRedir := httptest.NewRecorder()
+	br.ServeHTTP(recRedir, httptest.NewRequest(http.MethodGet, "/"+secret+"/redir", nil))
+	if recRedir.Code != http.StatusFound {
+		t.Fatalf("expected 302 passed through without following, got %d", recRedir.Code)
+	}
+	if got := recRedir.Header().Get("Location"); got != "/"+secret+"/events/abc" {
+		t.Fatalf("expected prefixed redirect Location, got %q", got)
 	}
 }
