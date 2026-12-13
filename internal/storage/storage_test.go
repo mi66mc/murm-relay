@@ -1,0 +1,268 @@
+package storage
+
+import (
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/mi66mc/murm-relay/internal/cursor"
+	"github.com/mi66mc/murm-relay/internal/protocol"
+)
+
+func mustPubEvent(t *testing.T, priv ed25519.PrivateKey, pub string, rev int64, status string, createdAt int64, body any) (*protocol.Event, *protocol.PublicationMeta) {
+	t.Helper()
+	ev, err := protocol.SignEvent(priv, protocol.UnsignedEvent{
+		Version:   1,
+		CreatedAt: createdAt,
+		Kind:      1,
+		Header: map[string]any{
+			"publication": pub,
+			"revision":    rev,
+			"status":      status,
+		},
+		Content: body,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm, err := protocol.ValidatePublication(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ev, pm
+}
+
+func TestThreeStateTombstonesAndOrphanReclamation(t *testing.T) {
+	now := time.Unix(1710000000, 0)
+	st, err := Open(Options{
+		Path:                        ":memory:",
+		MaxStorageBytes:             10 * 1024 * 1024,
+		MaxPublicationStates:        2, // tight budget to test active/protected/orphan rules
+		PublicationTombstoneSeconds: 300,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	st.SetClock(func() time.Time { return now })
+
+	_, priv, _ := ed25519.GenerateKey(nil)
+	codec := cursor.NewCodec(st.CursorSecret(), "relay-test")
+
+	retLong := int64(100)
+	retShort := int64(30)
+	longPol := protocol.KindPolicy{EventBytes: 65536, RetentionSeconds: &retLong, MaxRetentionSeconds: &retLong}
+	shortPol := protocol.KindPolicy{EventBytes: 65536, RetentionSeconds: &retShort, MaxRetentionSeconds: &retShort}
+
+	// Admit pub-1 rev 1 (long retention) and rev 2 (short retention).
+	ev1, pm1 := mustPubEvent(t, priv, "pub-1", 1, "published", 1710000000, "v1")
+	if _, err := st.AdmitEvent(ev1, pm1, longPol); err != nil {
+		t.Fatal(err)
+	}
+	ev2, pm2 := mustPubEvent(t, priv, "pub-1", 2, "published", 1710000001, "v2")
+	if _, err := st.AdmitEvent(ev2, pm2, shortPol); err != nil {
+		t.Fatal(err)
+	}
+
+	// Admit pub-2 (fills slot 2 as Active).
+	evP2, pmP2 := mustPubEvent(t, priv, "pub-2", 1, "published", 1710000002, "p2")
+	if _, err := st.AdmitEvent(evP2, pmP2, longPol); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance to t+40s: pub-1 rev 2 expired, rev 1 still retained -> pub-1 is a PROTECTED tombstone!
+	now = now.Add(40 * time.Second)
+	if err := st.SweepExpired(); err != nil {
+		t.Fatal(err)
+	}
+
+	total, active, protected, orphan, err := st.PublicationStateCounts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 || active != 1 || protected != 1 || orphan != 0 {
+		t.Fatalf("expected (2,1,1,0), got (%d,%d,%d,%d)", total, active, protected, orphan)
+	}
+
+	// view: current MUST NOT resurrect rev 1 of pub-1!
+	qReq := &protocol.QueryRequest{
+		Filters: []protocol.Filter{{Kinds: []int64{1}}},
+		Limit:   10,
+		View:    "current",
+	}
+	qRes, err := st.QueryEvents(qReq, QueryOptions{
+		MaxResponseBytes: 1024 * 1024,
+		MaxJSONDepth:     32,
+		CursorTTLSeconds: 600,
+		FilterHash:       "fh",
+	}, codec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(qRes.Events) != 1 {
+		t.Fatalf("expected only pub-2 in view: current (rev 1 of pub-1 must not resurrect), got %d", len(qRes.Events))
+	}
+
+	// Budget is full of 1 Active + 1 Protected -> admitting pub-3 MUST fail with ErrPublicationStateBudgetFull.
+	evP3, pmP3 := mustPubEvent(t, priv, "pub-3", 1, "published", 1710000003, "p3")
+	if _, err := st.AdmitEvent(evP3, pmP3, longPol); !errors.Is(err, ErrPublicationStateBudgetFull) {
+		t.Fatalf("expected ErrPublicationStateBudgetFull, got %v", err)
+	}
+
+	// Advance to t+110s: rev 1 of pub-1 AND pub-2 expire -> both become ORPHAN tombstones!
+	now = now.Add(70 * time.Second)
+	if err := st.SweepExpired(); err != nil {
+		t.Fatal(err)
+	}
+	_, active, protected, orphan, _ = st.PublicationStateCounts()
+	if active != 0 || protected != 0 || orphan != 2 {
+		t.Fatalf("expected 2 orphan tombstones, got active=%d protected=%d orphan=%d", active, protected, orphan)
+	}
+
+	// Admitting pub-3 now MUST succeed by reclaiming an orphan tombstone!
+	if _, err := st.AdmitEvent(evP3, pmP3, longPol); err != nil {
+		t.Fatalf("expected pub-3 admission after orphan reclamation, got %v", err)
+	}
+}
+
+func TestWithdrawalSelectionBeforeFilterAndKeysetPagination(t *testing.T) {
+	st, err := Open(Options{
+		Path:                        ":memory:",
+		MaxStorageBytes:             10 * 1024 * 1024,
+		MaxPublicationStates:        100,
+		PublicationTombstoneSeconds: 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	_, priv, _ := ed25519.GenerateKey(nil)
+	codec := cursor.NewCodec(st.CursorSecret(), "relay-test")
+	pol := protocol.KindPolicy{EventBytes: 65536}
+
+	// Withdraw pub-w (rev 1 published, rev 2 withdrawn) -> filtering status=published must NOT return rev 1!
+	w1, pmW1 := mustPubEvent(t, priv, "pub-w", 1, "published", 1710000000, "old")
+	w2, pmW2 := mustPubEvent(t, priv, "pub-w", 2, "withdrawn", 1710000005, nil)
+	_, _ = st.AdmitEvent(w1, pmW1, pol)
+	_, _ = st.AdmitEvent(w2, pmW2, pol)
+
+	pubOnlyFilter := []protocol.Filter{{
+		Kinds:  []int64{1},
+		Header: []protocol.HeaderCondition{{Path: "/status", Op: "eq", Value: "published"}},
+	}}
+	res, err := st.QueryEvents(&protocol.QueryRequest{
+		Filters: pubOnlyFilter,
+		Limit:   10,
+		View:    "current",
+	}, QueryOptions{MaxResponseBytes: 1024 * 1024, MaxJSONDepth: 32, CursorTTLSeconds: 600, FilterHash: "pub"}, codec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Events) != 0 {
+		t.Fatalf("withdrawn publication resurrected under published-only filter: got %d", len(res.Events))
+	}
+
+	// Add 25 published works and paginate with varying limits (7 -> 10 -> 20).
+	for i := 0; i < 25; i++ {
+		ev, pm := mustPubEvent(t, priv, fmt.Sprintf("art-%02d", i), 1, "published", 1710000100+int64(i), "body")
+		if _, err := st.AdmitEvent(ev, pm, pol); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	seen := make(map[string]struct{})
+	limits := []int64{7, 10, 20}
+	var curPayload *cursor.QueryPayload
+	canonF, _ := protocol.CanonicalFiltersJSON(pubOnlyFilter, "current")
+	fHash := cursor.FilterHash(canonF)
+
+	for page, lim := range limits {
+		resp, err := st.QueryEvents(&protocol.QueryRequest{
+			Filters: pubOnlyFilter,
+			Limit:   lim,
+			View:    "current",
+		}, QueryOptions{
+			MaxResponseBytes: 1024 * 1024,
+			MaxJSONDepth:     32,
+			CursorTTLSeconds: 600,
+			FilterHash:       fHash,
+			CursorPayload:    curPayload,
+		}, codec)
+		if err != nil {
+			t.Fatalf("page %d failed: %v", page, err)
+		}
+		for _, raw := range resp.Events {
+			var obj map[string]any
+			_ = json.Unmarshal(raw, &obj)
+			id := obj["id"].(string)
+			if _, dup := seen[id]; dup {
+				t.Fatalf("duplicate event ID across pages: %s", id)
+			}
+			seen[id] = struct{}{}
+		}
+		if page < len(limits)-1 {
+			if resp.NextCursor == nil {
+				t.Fatalf("expected next_cursor on page %d", page)
+			}
+			curPayload, err = codec.DecodeQuery(*resp.NextCursor, fHash)
+			if err != nil {
+				t.Fatalf("DecodeQuery failed: %v", err)
+			}
+		} else if resp.NextCursor != nil {
+			t.Fatalf("expected nil next_cursor on final page")
+		}
+	}
+	if len(seen) != 25 {
+		t.Fatalf("expected 25 unique events across pages, got %d", len(seen))
+	}
+}
+
+func TestSyncAdmissionOrderFindsLateOldEvent(t *testing.T) {
+	st, err := Open(Options{
+		Path:                        ":memory:",
+		MaxStorageBytes:             10 * 1024 * 1024,
+		MaxPublicationStates:        100,
+		PublicationTombstoneSeconds: 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	_, priv, _ := ed25519.GenerateKey(nil)
+	codec := cursor.NewCodec(st.CursorSecret(), "relay-test")
+	pol := protocol.KindPolicy{EventBytes: 65536}
+
+	newer, pmNew := mustPubEvent(t, priv, "newer", 1, "published", 1720000000, "new")
+	_, _ = st.AdmitEvent(newer, pmNew, pol)
+
+	filters := []protocol.Filter{{Kinds: []int64{1}}}
+	canonF, _ := protocol.CanonicalFiltersJSON(filters, "")
+	fHash := cursor.FilterHash(canonF)
+
+	s1, err := st.SyncEvents(&protocol.SyncRequest{Filters: filters, Limit: 10}, SyncOptions{
+		MaxResponseBytes: 1024 * 1024, MaxJSONDepth: 32, CursorTTLSeconds: 600, FilterHash: fHash, StartAfterSeq: 0,
+	}, codec)
+	if err != nil || len(s1.Events) != 1 || s1.HasMore {
+		t.Fatalf("unexpected initial sync: %+v err=%v", s1, err)
+	}
+
+	// Now admit an OLDER event (created_at much earlier) AFTER the sync cursor!
+	olderLate, pmOld := mustPubEvent(t, priv, "older-late", 1, "published", 1700000000, "old-late")
+	_, _ = st.AdmitEvent(olderLate, pmOld, pol)
+
+	cp, err := codec.DecodeSync(s1.Cursor, fHash, st.StoreEpoch())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := st.SyncEvents(&protocol.SyncRequest{Filters: filters, Limit: 10}, SyncOptions{
+		MaxResponseBytes: 1024 * 1024, MaxJSONDepth: 32, CursorTTLSeconds: 600, FilterHash: fHash, StartAfterSeq: cp.AdmissionSeq,
+	}, codec)
+	if err != nil || len(s2.Events) != 1 {
+		t.Fatalf("sync missed late old event: %+v err=%v", s2, err)
+	}
+}
