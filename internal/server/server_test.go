@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -335,5 +336,199 @@ func TestIfNoneMatchReturns304AndPoWRotation(t *testing.T) {
 	srv.ServeHTTP(rec200, req200)
 	if rec200.Code != http.StatusOK || rec200.Body.Len() == 0 {
 		t.Fatalf("non-matching If-None-Match expected 200 with body, got code=%d len=%d", rec200.Code, rec200.Body.Len())
+	}
+}
+
+func TestTracks1And2EndToEndProfilesCommentsRelaysAndDelegation(t *testing.T) {
+	now := time.Unix(1_720_000_000, 0)
+	srv, st := newTestRelay(t, nil)
+	srv.SetClock(func() time.Time { return now })
+	st.SetClock(func() time.Time { return now })
+
+	// 1. GET /info advertises all Track 1 + Track 2 capabilities.
+	recInfo := httptest.NewRecorder()
+	srv.ServeHTTP(recInfo, httptest.NewRequest(http.MethodGet, "/info", nil))
+	var info protocol.InfoResponse
+	_ = json.Unmarshal(recInfo.Body.Bytes(), &info)
+	if !info.Features.RelayAnnouncements || !info.Features.Delegation || len(info.AcceptedKinds) != 7 {
+		t.Fatalf("unexpected /info features: %+v", info)
+	}
+
+	_, masterPriv, _ := ed25519.GenerateKey(nil)
+	devPub, devPriv, _ := ed25519.GenerateKey(nil)
+	devHex := hex.EncodeToString(devPub)
+
+	postEvent := func(priv ed25519.PrivateKey, u protocol.UnsignedEvent) *protocol.Event {
+		t.Helper()
+		ev, err := protocol.SignEvent(priv, u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/events", bytes.NewReader(ev.Canonical))
+		req.Header.Set("Content-Type", "application/json")
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("POST /events kind=%d failed: %d %s", u.Kind, rec.Code, rec.Body.String())
+		}
+		return ev
+	}
+
+	// 2. Kind 0 profile + Kind 1 publication + Kind 2 comment + Kind 5 relay list.
+	postEvent(masterPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1_720_000_000, Kind: protocol.KindProfile,
+		Header:  map[string]any{"revision": int64(1), "status": "published"},
+		Content: map[string]any{"name": "alice", "display_name": "Alice"},
+	})
+	pub := postEvent(masterPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1_720_000_001, Kind: protocol.KindPublication,
+		Header:  map[string]any{"publication": "post-1", "revision": int64(1), "status": "published"},
+		Content: "Hello world",
+	})
+	postEvent(devPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1_720_000_002, Kind: protocol.KindComment,
+		Header:  map[string]any{"comment": "c-1", "revision": int64(1), "status": "published", "reply_to": pub.ID, "root": pub.ID},
+		Content: "Nice post!",
+	})
+	postEvent(masterPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1_720_000_003, Kind: protocol.KindRelayList,
+		Header:  map[string]any{"revision": int64(1), "status": "published"},
+		Content: map[string]any{"relays": []any{map[string]any{"url": "https://relay.example", "transport": "https", "role": "both"}}},
+	})
+
+	// Query comments by /reply_to.
+	qComBody := `{"filters":[{"kinds":[2],"header":[{"path":"/reply_to","op":"eq","value":"` + pub.ID + `"}]}],"limit":10,"view":"current"}`
+	recQ := httptest.NewRecorder()
+	reqQ := httptest.NewRequest(http.MethodPost, "/events/query", strings.NewReader(qComBody))
+	reqQ.Header.Set("Content-Type", "application/json")
+	srv.ServeHTTP(recQ, reqQ)
+	var qRes protocol.QueryResponse
+	_ = json.Unmarshal(recQ.Body.Bytes(), &qRes)
+	if recQ.Code != http.StatusOK || len(qRes.Events) != 1 {
+		t.Fatalf("expected 1 comment for pub, got code=%d events=%d", recQ.Code, len(qRes.Events))
+	}
+
+	// 3. Kind 4 relay announcement -> served by GET /relays until withdrawn.
+	_, relayPriv, _ := ed25519.GenerateKey(nil)
+	ann := postEvent(relayPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1_720_000_004, Kind: protocol.KindRelayAnnouncement,
+		Header: map[string]any{
+			"revision":   int64(1),
+			"status":     "published",
+			"expires_at": int64(1_720_003_600),
+			"transports": []any{map[string]any{"type": "https", "url": "https://public.example"}},
+		},
+		Content: map[string]any{"name": "Public Relay"},
+	})
+	recRel := httptest.NewRecorder()
+	srv.ServeHTTP(recRel, httptest.NewRequest(http.MethodGet, "/relays", nil))
+	var relResp protocol.RelaysResponse
+	_ = json.Unmarshal(recRel.Body.Bytes(), &relResp)
+	if recRel.Code != http.StatusOK || len(relResp.Relays) != 1 || !strings.Contains(string(relResp.Relays[0]), ann.ID) {
+		t.Fatalf("GET /relays expected active announcement, got code=%d body=%s", recRel.Code, recRel.Body.String())
+	}
+
+	// Withdraw announcement -> GET /relays becomes empty.
+	postEvent(relayPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1_720_000_005, Kind: protocol.KindRelayAnnouncement,
+		Header:  map[string]any{"revision": int64(2), "status": "withdrawn", "expires_at": int64(1_720_003_600)},
+		Content: nil,
+	})
+	recRel2 := httptest.NewRecorder()
+	srv.ServeHTTP(recRel2, httptest.NewRequest(http.MethodGet, "/relays", nil))
+	var relResp2 protocol.RelaysResponse
+	_ = json.Unmarshal(recRel2.Body.Bytes(), &relResp2)
+	if recRel2.Code != http.StatusOK || len(relResp2.Relays) != 0 {
+		t.Fatalf("GET /relays expected 0 after withdrawal, got %d", len(relResp2.Relays))
+	}
+
+	// 4. Kind 6 delegation + delegated post + Kind 7 revocation over HTTP.
+	del := postEvent(masterPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1_720_000_006, Kind: protocol.KindDelegation,
+		Header:  map[string]any{"delegate": devHex, "allowed_kinds": []any{int64(1)}},
+		Content: nil,
+	})
+	postEvent(devPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1_720_000_007, Kind: protocol.KindPublication,
+		Header:  map[string]any{"delegation": del.ID, "publication": "post-1", "revision": int64(2), "status": "published"},
+		Content: "Delegated edit",
+	})
+	postEvent(masterPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1_720_000_008, Kind: protocol.KindRevocation,
+		Header:  map[string]any{"revoked_delegation": del.ID},
+		Content: nil,
+	})
+}
+
+func TestAdaptivePoWTriggersOnBurstAndAcceptsMurmPow(t *testing.T) {
+	now := time.Unix(1_720_000_000, 0)
+	srv, st := newTestRelay(t, func(c *config.Config) {
+		c.CurrentPowBits = 0
+		c.Pow.DefaultMinBits = 0
+		c.Pow.MaxRequiredBits = 16
+		c.AdaptivePow = config.AdaptivePowConfig{
+			Enabled:           true,
+			BaseAttackBits:    8,
+			StepBits:          2,
+			WindowSeconds:     60,
+			ThresholdRequests: 3,
+			CooldownWindows:   2,
+		}
+	})
+	srv.SetClock(func() time.Time { return now })
+	st.SetClock(func() time.Time { return now })
+
+	_, priv, _ := ed25519.GenerateKey(nil)
+	makeEv := func(slug string, ts int64) *protocol.Event {
+		ev, err := protocol.SignEvent(priv, protocol.UnsignedEvent{
+			Version: 1, CreatedAt: ts, Kind: protocol.KindPublication,
+			Header:  map[string]any{"publication": slug, "revision": int64(1), "status": "published"},
+			Content: "burst body",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ev
+	}
+
+	// First 2 requests succeed without PoW.
+	for i, slug := range []string{"b1", "b2"} {
+		ev := makeEv(slug, 1_720_000_000+int64(i))
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/events", bytes.NewReader(ev.Canonical))
+		req.Header.Set("Content-Type", "application/json")
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("burst req %d expected 201, got %d", i+1, rec.Code)
+		}
+	}
+
+	// 3rd request crosses threshold -> adaptive PoW escalates to 8 bits and returns 422 pow_required!
+	ev3 := makeEv("b3", 1_720_000_002)
+	rec3 := httptest.NewRecorder()
+	req3 := httptest.NewRequest(http.MethodPost, "/events", bytes.NewReader(ev3.Canonical))
+	req3.Header.Set("Content-Type", "application/json")
+	srv.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("3rd burst req expected 422 pow_required, got %d: %s", rec3.Code, rec3.Body.String())
+	}
+	var prob protocol.ProblemDetails
+	_ = json.Unmarshal(rec3.Body.Bytes(), &prob)
+	if prob.Code != "pow_required" || prob.RequiredBits == nil || *prob.RequiredBits != 8 {
+		t.Fatalf("expected adaptive 8-bit pow_required, got %+v", prob)
+	}
+
+	// Solve Murm-Pow and resubmit -> 201 Created!
+	nonce, err := protocol.MineSubmissionPoW(context.Background(), prob.Challenge, ev3.RawID, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec3OK := httptest.NewRecorder()
+	req3OK := httptest.NewRequest(http.MethodPost, "/events", bytes.NewReader(ev3.Canonical))
+	req3OK.Header.Set("Content-Type", "application/json")
+	req3OK.Header.Set("Murm-Pow", prob.Challenge+":"+nonce)
+	srv.ServeHTTP(rec3OK, req3OK)
+	if rec3OK.Code != http.StatusCreated {
+		t.Fatalf("resubmission with Murm-Pow expected 201, got %d: %s", rec3OK.Code, rec3OK.Body.String())
 	}
 }

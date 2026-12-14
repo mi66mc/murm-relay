@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/mi66mc/murm-relay/internal/config"
@@ -25,16 +24,16 @@ import (
 
 // RelayServer implements the MIP-03 POST-only HTTP interface.
 type RelayServer struct {
-	cfg        config.Config
-	info       protocol.InfoResponse
-	store      *storage.Store
-	cursors    *cursor.Codec
-	limiter    *ratelimit.Limiter
-	challenges *pow.ChallengeIssuer
-	prop       *propagation.Worker
-	powBits    atomic.Int32
-	nowFn      func() time.Time
-	mux        *http.ServeMux
+	cfg         config.Config
+	info        protocol.InfoResponse
+	store       *storage.Store
+	cursors     *cursor.Codec
+	limiter     *ratelimit.Limiter
+	challenges  *pow.ChallengeIssuer
+	adaptivePow *pow.AdaptiveController
+	prop        *propagation.Worker
+	nowFn       func() time.Time
+	mux         *http.ServeMux
 }
 
 func New(cfg config.Config, store *storage.Store, prop *propagation.Worker) *RelayServer {
@@ -45,21 +44,37 @@ func New(cfg config.Config, store *storage.Store, prop *propagation.Worker) *Rel
 		cursors:    cursor.NewCodec(store.CursorSecret(), cfg.RelayID),
 		limiter:    ratelimit.New(cfg.EffectiveRateLimits()),
 		challenges: pow.NewChallengeIssuer(cfg.PowChallengeTTL),
-		prop:       prop,
-		nowFn:      time.Now,
-		mux:        http.NewServeMux(),
+		adaptivePow: pow.NewAdaptiveController(pow.AdaptiveConfig{
+			Enabled:           cfg.AdaptivePow.Enabled,
+			MinBits:           int(cfg.Pow.DefaultMinBits),
+			MaxBits:           int(cfg.Pow.MaxRequiredBits),
+			InitialBits:       cfg.CurrentPowBits,
+			BaseAttackBits:    cfg.AdaptivePow.BaseAttackBits,
+			StepBits:          cfg.AdaptivePow.StepBits,
+			WindowSeconds:     cfg.AdaptivePow.WindowSeconds,
+			ThresholdRequests: cfg.AdaptivePow.ThresholdRequests,
+			CooldownWindows:   cfg.AdaptivePow.CooldownWindows,
+		}),
+		prop:  prop,
+		nowFn: time.Now,
+		mux:   http.NewServeMux(),
 	}
-	s.powBits.Store(int32(cfg.CurrentPowBits))
 	s.registerRoutes()
 	return s
 }
 
 func (s *RelayServer) SetClock(fn func() time.Time) {
 	s.nowFn = fn
+	s.adaptivePow.SetClock(fn)
 }
 
 func (s *RelayServer) SetCurrentPowBits(bits int) {
-	s.powBits.Store(int32(bits))
+	s.adaptivePow.SetBits(bits)
+}
+
+// CurrentPowBits returns the currently active PoW difficulty (including adaptive scaling).
+func (s *RelayServer) CurrentPowBits() int {
+	return s.adaptivePow.CurrentBits()
 }
 
 // RotatePoWSecret rotates the stateless HMAC-SHA256 PoW challenge secret while
@@ -148,8 +163,20 @@ func (s *RelayServer) handleRelays(w http.ResponseWriter, r *http.Request) {
 	if !s.checkRate(w, r, "relays") {
 		return
 	}
-	writeProblem(w, http.StatusUnprocessableEntity, "unsupported_feature", "Unsupported feature",
-		"Signed relay announcements are not enabled on this relay.", "")
+	if !s.cfg.RelayAnnouncementsEnabled {
+		writeProblem(w, http.StatusUnprocessableEntity, "unsupported_feature", "Unsupported feature",
+			"Signed relay announcements are not enabled on this relay.", "")
+		return
+	}
+	relays, err := s.store.ListActiveRelayAnnouncements(100)
+	if err != nil {
+		writeUnavailable(w, "Failed to list relay announcements.", 5)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(protocol.RelaysResponse{Relays: relays})
 }
 
 func (s *RelayServer) handleEvents(w http.ResponseWriter, r *http.Request) {
@@ -214,14 +241,17 @@ func (s *RelayServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var pubMeta *protocol.PublicationMeta
-	if ev.Kind == protocol.KindPublication {
-		pm, perr := protocol.ValidatePublication(ev)
-		if perr != nil {
-			writeProblem(w, http.StatusUnprocessableEntity, "invalid_event", "Invalid event", perr.Error(), "")
-			return
+	kv, kerr := protocol.ValidateEventKind(ev)
+	if kerr != nil {
+		writeProblem(w, http.StatusUnprocessableEntity, "invalid_event", "Invalid event", kerr.Error(), "")
+		return
+	}
+	if !s.cfg.DelegationEnabled && kv != nil {
+		kv.Delegation = nil
+		kv.Revocation = nil
+		if kv.Entity != nil {
+			kv.Entity.DelegationID = ""
 		}
-		pubMeta = pm
 	}
 
 	// Local admission policy: future clock skew.
@@ -232,8 +262,8 @@ func (s *RelayServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Local admission policy: optional PoW (event-bound header.pow OR submission-bound Murm-Pow).
-	reqBits := int(s.powBits.Load())
+	// Local admission policy: optional PoW (adaptive or fixed; header.pow OR Murm-Pow).
+	reqBits := s.adaptivePow.RecordPublishAttempt()
 	if reqBits > 0 {
 		powOK := protocol.CheckEventPoW(ev, reqBits)
 		if !powOK {
@@ -267,7 +297,7 @@ func (s *RelayServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	admit, err := s.store.AdmitEvent(ev, pubMeta, effPolicy)
+	admit, err := s.store.AdmitEventValidated(ev, kv, effPolicy)
 	if err != nil {
 		switch {
 		case errors.Is(err, storage.ErrPublicationStateBudgetFull):

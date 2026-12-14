@@ -204,17 +204,13 @@ func runImportBundle(cfg config.Config, store *storage.Store, path string) error
 			return nil
 		}
 
-		var pubMeta *protocol.PublicationMeta
-		if ev.Kind == protocol.KindPublication {
-			pm, perr := protocol.ValidatePublication(ev)
-			if perr != nil {
-				skipped++
-				return nil
-			}
-			pubMeta = pm
+		kv, kerr := protocol.ValidateEventKind(ev)
+		if kerr != nil {
+			skipped++
+			return nil
 		}
 
-		ar, aerr := store.AdmitEvent(ev, pubMeta, effPolicy)
+		ar, aerr := store.AdmitEventValidated(ev, kv, effPolicy)
 		if aerr != nil {
 			return aerr
 		}

@@ -1,12 +1,12 @@
 # murm-relay
 
-A pure-Go, zero-CGO relay and stealth entry bridge implementing the [Murm protocol specifications](https://github.com/mi66mc/mips) (`MIP-01` through `MIP-09`, commit `c11b5c1`).
+A pure-Go, zero-CGO relay and stealth entry bridge implementing the [Murm protocol specifications](https://github.com/mi66mc/mips) (`MIP-01` through `MIP-11`).
 
 Murm is a decentralized, local-first protocol for immutable signed events with no protocol login, accounts, or central identity authority. This repository provides the server-side stack designed for censorship resilience, anti-seizure operator hygiene, and cross-language interoperability.
 
 ## Binaries
 
-- **`murm-relay`** (`cmd/murm-relay`): Persistent SQLite WAL relay implementing the `publications-test-v1` profile, POST-only HTTP API (with configurable CORS and `If-None-Match` `304`), live keyset `view: current`, 3-state `publication_states` anti-rollback with orphan tombstone reclamation, stateless rotating-secret HMAC Proof-of-Work (`header.pow` + `Murm-Pow`), streaming gzip cutoff, `.onion`-only outbound Tor routing, periodic peer sync recovery with persisted cursors, and CLI `.murm` offline bundle import/export.
+- **`murm-relay`** (`cmd/murm-relay`): Persistent SQLite WAL relay implementing kinds `0` (profiles), `1` (publications), `2` (threaded comments), `4` (signed relay announcements via `GET /relays`), `5` (user relay lists), and `6`/`7` (`MIP-10` delegated signing & revocation), POST-only HTTP API (with configurable CORS and `If-None-Match` `304`), live keyset `view: current`, 3-state anti-rollback tombstones, stateless rotating-secret HMAC PoW with optional RAM-only adaptive burst scaling, streaming gzip cutoff, `.onion`-only outbound Tor routing, periodic peer sync recovery with persisted cursors, and CLI `.murm` offline bundle import/export.
 - **`murm-bridge`** (`cmd/murm-bridge`): Stateless, RAM-only `stealth-https` entry bridge for disposable clearnet domains. Serves a built-in or custom static directory (`-decoy-dir` / `MURM_DECOY_DIR`) decoy site on every unprefixed route or method (zero `urn:murm:problem:*` leakage) and forwards valid `/<secret>/*` requests over Tor SOCKS5 to an `.onion`-only core relay.
 
 ## Repository Layout
@@ -125,13 +125,15 @@ To hide the core relay's real IP and keep clearnet domains disposable:
 - **Strict JSON (`MIP-01`):** Rejects duplicate object keys at any depth, lone UTF-16 surrogates, floating-point numbers, and lossy rounding (`0.99999999999999999`). Numbers are restricted to exact safe integers (`-(2^53 - 1)` to `2^53 - 1`).
 - **JCS + Ed25519 (`MIP-02`):** RFC 8785 UTF-16 code-unit key sorting, SHA-256 `id`, 46-byte domain-separated signing (`"murm-event-v1\0" || raw_id`), standard RFC 8032 `S < L` verification, plus `header.pow` and 70-byte `murm-pow-v1\0` submission PoW verified against exact MIP-02 test vectors.
 - **POST-Only HTTP (`MIP-03`):** `POST /events`, `GET /events/{id}` (immutable `ETag`, `Cache-Control`, and `If-None-Match` `304 Not Modified`), `POST /events/query` (live keyset pagination with `limit` unbound from cursor), `POST /events/sync`, `GET /info`, configurable CORS allowlists, streaming `gzip` cutoff against decompression bombs, and startup `response_bytes` invariants against sync poison pills.
-- **Permissionless Anti-Spam (`MIP-02` / `MIP-03`):** Optional PoW supports both portable `header.pow` and stateless rotating-secret HMAC `422 pow_required` challenges (`Murm-Pow: <challenge>:<nonce>`), allowing third-party `.murm` carriers and peer relays to satisfy PoW without the signer's private key and with zero per-challenge server RAM state.
-- **3-State Anti-Rollback (`MIP-03` / `MIP-04`):** Tracks **Active** publications, **Protected** tombstones (winning revision expired while lower revisions remain servable), and **Orphan** tombstones (no revisions servable), reclaiming orphans oldest-first under budget pressure so open admission cannot permanently brick the relay.
+- **Permissionless Anti-Spam (`MIP-02` / `MIP-03`):** Optional PoW supports both portable `header.pow` and stateless rotating-secret HMAC `422 pow_required` challenges (`Murm-Pow: <challenge>:<nonce>`), plus an optional RAM-only **adaptive PoW controller** (`adaptive_pow`) that automatically escalates difficulty under publish floods and cools back down during quiet windows without logging client IPs.
+- **Validated Kinds (`MIP-04`, `MIP-06`, `MIP-10`, `MIP-11`):**
+  - `kind: 0` (`profile`), `kind: 1` (`publication`), `kind: 2` (`comment` with `/reply_to` and `/root`), `kind: 4` (`relay_announcement` served on `GET /relays` excluding expired/withdrawn/stealth-bridge entries), and `kind: 5` (`relay_list`) all share live `view: current` and 3-state anti-rollback tombstones (Active / Protected / Orphan).
+  - `kind: 6` (`delegation`) and `kind: 7` (`revocation`) implement `MIP-10` anti-confiscation key delegation with immediate revocation-safe recomputation (recovering even if a confiscated device forged `revision: MAX_SAFE_INTEGER`) and out-of-order revocation persistence.
 - **Peer Sync Recovery & Offline `.murm` Bundles (`MIP-06`):** Background sync worker pulls missed events from peers over `POST /events/sync` (verifying entire batches before storing or advancing SQLite-persisted cursors, recovering automatically from `410 cursor_expired` / peer rebuilds, and refusing `3xx` redirects), alongside CLI `-export-bundle` / `-import-bundle` streaming NDJSON tools (`internal/protocol/bundle.go`).
 
 ## Scope and Status
 
-This is an experimental draft implementation targeting the `publications-test-v1` profile (`kind: 1`). It has not undergone an external security audit. Higher-level draft areas—OHTTP encapsulation (`RFC 9458`), signed relay announcements (`GET /relays`), `MIP-10` key delegation/revocation, set reconciliation, and `MIP-07` private messaging—are outside this initial milestone.
+This is an experimental draft implementation covering `MIP-01` through `MIP-06` and `MIP-09` through `MIP-11` (kinds `0`, `1`, `2`, `4`, `5`, `6`, `7`). It has not undergone an external security audit. Higher-level draft areas—OHTTP encapsulation (`RFC 9458`), SHA-256 content-addressed media blobs, set reconciliation, and `MIP-07` encrypted private messaging—are outside this milestone.
 
 ## License
 

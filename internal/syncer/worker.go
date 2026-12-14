@@ -219,9 +219,9 @@ func (w *Worker) SyncPeerOnce(ctx context.Context, peer string) (SyncStats, erro
 		// Phase 1: cryptographically and semantically verify the entire batch BEFORE
 		// mutating local storage or advancing the cursor.
 		type verifiedItem struct {
-			ev      *protocol.Event
-			pubMeta *protocol.PublicationMeta
-			policy  protocol.KindPolicy
+			ev     *protocol.Event
+			kv     *protocol.KindValidation
+			policy protocol.KindPolicy
 		}
 		toAdmit := make([]verifiedItem, 0, len(resp.Events))
 		now := w.nowFn().Unix()
@@ -232,13 +232,9 @@ func (w *Worker) SyncPeerOnce(ctx context.Context, peer string) (SyncStats, erro
 				return stats, fmt.Errorf("%w: %v", ErrInvalidBatch, verr)
 			}
 
-			var pubMeta *protocol.PublicationMeta
-			if ev.Kind == protocol.KindPublication {
-				pm, perr := protocol.ValidatePublication(ev)
-				if perr != nil {
-					return stats, fmt.Errorf("%w: %v", ErrInvalidBatch, perr)
-				}
-				pubMeta = pm
+			kv, kerr := protocol.ValidateEventKind(ev)
+			if kerr != nil {
+				return stats, fmt.Errorf("%w: %v", ErrInvalidBatch, kerr)
 			}
 
 			// Local policy checks (valid signed event refused by policy -> skip without wedging cursor).
@@ -257,15 +253,15 @@ func (w *Worker) SyncPeerOnce(ctx context.Context, peer string) (SyncStats, erro
 			}
 
 			toAdmit = append(toAdmit, verifiedItem{
-				ev:      ev,
-				pubMeta: pubMeta,
-				policy:  effPolicy,
+				ev:     ev,
+				kv:     kv,
+				policy: effPolicy,
 			})
 		}
 
 		// Phase 2: admit verified events into local storage.
 		for _, item := range toAdmit {
-			admit, aerr := w.store.AdmitEvent(item.ev, item.pubMeta, item.policy)
+			admit, aerr := w.store.AdmitEventValidated(item.ev, item.kv, item.policy)
 			if aerr != nil {
 				if errors.Is(aerr, storage.ErrPublicationStateBudgetFull) {
 					stats.PolicySkip++

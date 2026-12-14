@@ -10,6 +10,14 @@
     "max_required_bits": 24
   },
   "current_pow_bits": 12,
+  "adaptive_pow": {
+    "enabled": true,
+    "base_attack_bits": 14,
+    "step_bits": 2,
+    "window_seconds": 60,
+    "threshold_requests": 30,
+    "cooldown_windows": 3
+  },
   "max_outbound_pow_bits": 16,
   "propagation_jitter_ms": 1500
 }

@@ -25,30 +25,44 @@ type SyncRecoveryConfig struct {
 	MaxPagesPerCycle int   `json:"max_pages_per_cycle"`
 }
 
+// AdaptivePowConfig controls automatic RAM-only PoW difficulty scaling under publish bursts.
+type AdaptivePowConfig struct {
+	Enabled           bool  `json:"enabled"`
+	BaseAttackBits    int   `json:"base_attack_bits"`
+	StepBits          int   `json:"step_bits"`
+	WindowSeconds     int64 `json:"window_seconds"`
+	ThresholdRequests int64 `json:"threshold_requests"`
+	CooldownWindows   int   `json:"cooldown_windows"`
+}
+
 // Config holds the full relay runtime configuration.
 type Config struct {
-	ListenAddr          string                     `json:"listen_addr"`
-	DBPath              string                     `json:"db_path"`
-	RelayID             string                     `json:"relay_id"`
-	NetworkMode         string                     `json:"network_mode"`       // "clearnet" | "onion_only" | "ohttp"
-	TorSOCKS5Addr       string                     `json:"tor_socks5_addr"`    // required for outbound peers in onion_only mode
-	TrustProxyHeader    bool                       `json:"trust_proxy_header"` // only when behind trusted reverse proxy in clearnet
-	CORSAllowedOrigins  []string                   `json:"cors_allowed_origins,omitempty"`
-	MaxStorageBytes     int64                      `json:"max_storage_bytes"`
-	AcceptedKinds       []int64                    `json:"accepted_kinds"`
-	AcceptUnknown       bool                       `json:"accept_unknown_kinds"`
-	Limits              protocol.Limits            `json:"limits"`
-	KindPolicies        protocol.KindPolicies      `json:"kind_policies"`
-	RateLimits          []protocol.RateLimitRule   `json:"rate_limits"`
-	Pow                 protocol.PowPolicy         `json:"pow"`
-	CurrentPowBits      int                        `json:"current_pow_bits"`
-	PowChallengeTTL     int64                      `json:"pow_challenge_ttl_seconds"`
-	Policies            protocol.Policies          `json:"policies"`
-	Propagation         protocol.PropagationPolicy `json:"propagation"`
-	SyncRecovery        SyncRecoveryConfig         `json:"sync_recovery"`
-	Peers               []string                   `json:"peers"`
-	MaxOutboundPow      int                        `json:"max_outbound_pow_bits"`
-	PropagationJitterMs int                        `json:"propagation_jitter_ms"`
+	ListenAddr                string                     `json:"listen_addr"`
+	DBPath                    string                     `json:"db_path"`
+	RelayID                   string                     `json:"relay_id"`
+	RelayPubkey               string                     `json:"relay_pubkey,omitempty"`
+	NetworkMode               string                     `json:"network_mode"`       // "clearnet" | "onion_only" | "ohttp"
+	TorSOCKS5Addr             string                     `json:"tor_socks5_addr"`    // required for outbound peers in onion_only mode
+	TrustProxyHeader          bool                       `json:"trust_proxy_header"` // only when behind trusted reverse proxy in clearnet
+	CORSAllowedOrigins        []string                   `json:"cors_allowed_origins,omitempty"`
+	MaxStorageBytes           int64                      `json:"max_storage_bytes"`
+	AcceptedKinds             []int64                    `json:"accepted_kinds"`
+	AcceptUnknown             bool                       `json:"accept_unknown_kinds"`
+	RelayAnnouncementsEnabled bool                       `json:"relay_announcements_enabled"`
+	DelegationEnabled         bool                       `json:"delegation_enabled"`
+	Limits                    protocol.Limits            `json:"limits"`
+	KindPolicies              protocol.KindPolicies      `json:"kind_policies"`
+	RateLimits                []protocol.RateLimitRule   `json:"rate_limits"`
+	Pow                       protocol.PowPolicy         `json:"pow"`
+	CurrentPowBits            int                        `json:"current_pow_bits"`
+	PowChallengeTTL           int64                      `json:"pow_challenge_ttl_seconds"`
+	AdaptivePow               AdaptivePowConfig          `json:"adaptive_pow"`
+	Policies                  protocol.Policies          `json:"policies"`
+	Propagation               protocol.PropagationPolicy `json:"propagation"`
+	SyncRecovery              SyncRecoveryConfig         `json:"sync_recovery"`
+	Peers                     []string                   `json:"peers"`
+	MaxOutboundPow            int                        `json:"max_outbound_pow_bits"`
+	PropagationJitterMs       int                        `json:"propagation_jitter_ms"`
 }
 
 // DefaultConfig returns a hardened publications-test-v1 configuration matching MIP-03.
@@ -60,13 +74,15 @@ func DefaultConfig() Config {
 	k1Bytes := int64(1048576)
 
 	return Config{
-		ListenAddr:      "127.0.0.1:8080",
-		DBPath:          ".murm-data/relay.db",
-		RelayID:         "local-relay",
-		NetworkMode:     NetworkModeClearnet,
-		MaxStorageBytes: 512 * 1024 * 1024,
-		AcceptedKinds:   []int64{1},
-		AcceptUnknown:   false,
+		ListenAddr:                "127.0.0.1:8080",
+		DBPath:                    ".murm-data/relay.db",
+		RelayID:                   "local-relay",
+		NetworkMode:               NetworkModeClearnet,
+		MaxStorageBytes:           512 * 1024 * 1024,
+		AcceptedKinds:             []int64{0, 1, 2, 4, 5, 6, 7},
+		AcceptUnknown:             false,
+		RelayAnnouncementsEnabled: true,
+		DelegationEnabled:         true,
 		Limits: protocol.Limits{
 			EventBytes:                  1048576,
 			RequestBytes:                1048576,
@@ -113,6 +129,14 @@ func DefaultConfig() Config {
 		},
 		CurrentPowBits:  0,
 		PowChallengeTTL: 120,
+		AdaptivePow: AdaptivePowConfig{
+			Enabled:           false,
+			BaseAttackBits:    12,
+			StepBits:          2,
+			WindowSeconds:     60,
+			ThresholdRequests: 30,
+			CooldownWindows:   3,
+		},
 		Policies: protocol.Policies{
 			EarlyRemoval: []string{"policy", "legal"},
 			Description:  "Public articles; local storage and bounded peer propagation.",
@@ -320,20 +344,59 @@ func (c *Config) EffectiveRateLimits() []protocol.RateLimitRule {
 // BuildInfoResponse constructs the MIP-03 GET /info document.
 func (c *Config) BuildInfoResponse() protocol.InfoResponse {
 	accepted := append([]int64(nil), c.AcceptedKinds...)
-	validated := make([]int64, 0, 1)
-	current := make([]int64, 0, 1)
-	headerFilters := make([]protocol.HeaderFilterCapability, 0, 5)
+	validated := make([]int64, 0, len(accepted))
+	current := make([]int64, 0, len(accepted))
+	headerFilters := make([]protocol.HeaderFilterCapability, 0, 16)
 
 	for _, k := range accepted {
-		if k == protocol.KindPublication {
-			validated = append(validated, 1)
-			current = append(current, 1)
+		if protocol.IsValidatedKind(k) {
+			validated = append(validated, k)
+		}
+		if protocol.IsCurrentViewKind(k) {
+			current = append(current, k)
+		}
+		switch k {
+		case protocol.KindProfile:
+			headerFilters = append(headerFilters,
+				protocol.HeaderFilterCapability{Kind: 0, Path: "/revision", Ops: []string{"eq"}},
+				protocol.HeaderFilterCapability{Kind: 0, Path: "/status", Ops: []string{"eq"}},
+			)
+		case protocol.KindPublication:
 			headerFilters = append(headerFilters,
 				protocol.HeaderFilterCapability{Kind: 1, Path: "/publication", Ops: []string{"eq"}},
 				protocol.HeaderFilterCapability{Kind: 1, Path: "/revision", Ops: []string{"eq"}},
 				protocol.HeaderFilterCapability{Kind: 1, Path: "/status", Ops: []string{"eq"}},
 				protocol.HeaderFilterCapability{Kind: 1, Path: "/topics", Ops: []string{"contains"}},
 				protocol.HeaderFilterCapability{Kind: 1, Path: "/language", Ops: []string{"eq"}},
+			)
+		case protocol.KindComment:
+			headerFilters = append(headerFilters,
+				protocol.HeaderFilterCapability{Kind: 2, Path: "/comment", Ops: []string{"eq"}},
+				protocol.HeaderFilterCapability{Kind: 2, Path: "/revision", Ops: []string{"eq"}},
+				protocol.HeaderFilterCapability{Kind: 2, Path: "/status", Ops: []string{"eq"}},
+				protocol.HeaderFilterCapability{Kind: 2, Path: "/reply_to", Ops: []string{"eq"}},
+				protocol.HeaderFilterCapability{Kind: 2, Path: "/root", Ops: []string{"eq"}},
+				protocol.HeaderFilterCapability{Kind: 2, Path: "/language", Ops: []string{"eq"}},
+			)
+		case protocol.KindRelayAnnouncement:
+			headerFilters = append(headerFilters,
+				protocol.HeaderFilterCapability{Kind: 4, Path: "/revision", Ops: []string{"eq"}},
+				protocol.HeaderFilterCapability{Kind: 4, Path: "/status", Ops: []string{"eq"}},
+			)
+		case protocol.KindRelayList:
+			headerFilters = append(headerFilters,
+				protocol.HeaderFilterCapability{Kind: 5, Path: "/revision", Ops: []string{"eq"}},
+				protocol.HeaderFilterCapability{Kind: 5, Path: "/status", Ops: []string{"eq"}},
+			)
+		case protocol.KindDelegation:
+			headerFilters = append(headerFilters,
+				protocol.HeaderFilterCapability{Kind: 6, Path: "/delegate", Ops: []string{"eq"}},
+				protocol.HeaderFilterCapability{Kind: 6, Path: "/allowed_kinds", Ops: []string{"contains"}},
+			)
+		case protocol.KindRevocation:
+			headerFilters = append(headerFilters,
+				protocol.HeaderFilterCapability{Kind: 7, Path: "/revoked_delegation", Ops: []string{"eq"}},
+				protocol.HeaderFilterCapability{Kind: 7, Path: "/revoked_delegate", Ops: []string{"eq"}},
 			)
 		}
 	}
@@ -342,13 +405,15 @@ func (c *Config) BuildInfoResponse() protocol.InfoResponse {
 		Protocol:           "murm",
 		Versions:           []int64{1},
 		Profiles:           []string{"publications-test-v1"},
+		RelayPubkey:        c.RelayPubkey,
 		AcceptedKinds:      accepted,
 		ValidatedKinds:     validated,
 		AcceptUnknownKinds: c.AcceptUnknown,
 		Features: protocol.Features{
 			Sync:               true,
 			CurrentKinds:       current,
-			RelayAnnouncements: false,
+			RelayAnnouncements: c.RelayAnnouncementsEnabled,
+			Delegation:         c.DelegationEnabled,
 			Lookup:             false,
 		},
 		Limits:        c.Limits,
