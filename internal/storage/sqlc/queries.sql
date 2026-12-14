@@ -229,6 +229,12 @@ WHERE master = ?
     OR (revoked_delegate IS NOT NULL AND revoked_delegate = ?)
   );
 
+-- name: CountRevocationByDelegationID :one
+SELECT COUNT(1)
+FROM revocations
+WHERE revoked_delegation IS NOT NULL
+  AND revoked_delegation = ?;
+
 -- name: ListPubStatesByRevokedGrant :many
 SELECT signer, kind, publication
 FROM publication_states
@@ -238,12 +244,43 @@ WHERE signer = ?
     OR (? != '' AND win_signer = ?)
   );
 
--- name: ListServableRevisionsForSlot :many
-SELECT id, signer, delegation_id, revision, status, created_at
-FROM events
-WHERE logical_author = ?
-  AND kind = ?
-  AND publication = ?
-  AND (max_retain_until IS NULL OR max_retain_until > ?)
-ORDER BY revision DESC, id DESC
-LIMIT 512;
+-- name: GetBestNonRevokedRevisionForSlot :one
+SELECT e.id, e.signer, e.delegation_id, e.revision, e.status, e.created_at
+FROM events e
+WHERE e.logical_author = ?
+  AND e.kind = ?
+  AND e.publication = ?
+  AND (e.max_retain_until IS NULL OR e.max_retain_until > ?)
+  AND (
+    e.signer = e.logical_author
+    OR NOT EXISTS (
+      SELECT 1 FROM revocations r
+      WHERE r.master = e.logical_author
+        AND (
+          (r.revoked_delegation IS NOT NULL AND e.delegation_id IS NOT NULL AND r.revoked_delegation = e.delegation_id)
+          OR (r.revoked_delegate IS NOT NULL AND r.revoked_delegate = e.signer)
+        )
+    )
+  )
+ORDER BY e.revision DESC, e.id DESC
+LIMIT 1;
+
+-- name: CountNonRevokedLowerRevisions :one
+SELECT COUNT(1)
+FROM events e
+WHERE e.logical_author = ?
+  AND e.kind = ?
+  AND e.publication = ?
+  AND e.id != ?
+  AND (e.max_retain_until IS NULL OR e.max_retain_until > ?)
+  AND (
+    e.signer = e.logical_author
+    OR NOT EXISTS (
+      SELECT 1 FROM revocations r
+      WHERE r.master = e.logical_author
+        AND (
+          (r.revoked_delegation IS NOT NULL AND e.delegation_id IS NOT NULL AND r.revoked_delegation = e.delegation_id)
+          OR (r.revoked_delegate IS NOT NULL AND r.revoked_delegate = e.signer)
+        )
+    )
+  );

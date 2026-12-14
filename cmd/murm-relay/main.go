@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -212,6 +213,10 @@ func runImportBundle(cfg config.Config, store *storage.Store, path string) error
 
 		ar, aerr := store.AdmitEventValidated(ev, kv, effPolicy)
 		if aerr != nil {
+			if errors.Is(aerr, storage.ErrUnauthorizedDelegation) {
+				skipped++
+				return nil
+			}
 			return aerr
 		}
 		if ar.AlreadyStored {

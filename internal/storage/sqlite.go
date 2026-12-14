@@ -26,6 +26,7 @@ var (
 	ErrPublicationStateBudgetFull = errors.New("active publication_states budget exhausted")
 	ErrOversizedServableEvent     = errors.New("servable event exceeds response_bytes limit")
 	ErrNotFound                   = errors.New("event not found")
+	ErrUnauthorizedDelegation     = errors.New("delegation revoked or out of scope")
 )
 
 // Store wraps SQLite WAL storage backed by sqlc-generated typed queries.

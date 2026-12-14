@@ -497,12 +497,16 @@ func TestMIP10DelegationAndRevocationRecoveryFromMaxSafeInt(t *testing.T) {
 		Content: nil,
 	})
 
-	// 3. device1 attempts withdrawal -> MUST NOT replace master's report-1!
-	admit(dev1Priv, protocol.UnsignedEvent{
+	// 3. device1 attempts withdrawal despite can_withdraw: false -> explicitly rejected!
+	evBadW, _ := protocol.SignEvent(dev1Priv, protocol.UnsignedEvent{
 		Version: 1, CreatedAt: 1720000002, Kind: protocol.KindPublication,
 		Header:  map[string]any{"delegation": del1.ID, "publication": "report-1", "revision": int64(99), "status": "withdrawn"},
 		Content: nil,
 	})
+	kvBadW, _ := protocol.ValidateEventKind(evBadW)
+	if _, err := st.AdmitEventValidated(evBadW, kvBadW, pol); !errors.Is(err, ErrUnauthorizedDelegation) {
+		t.Fatalf("expected ErrUnauthorizedDelegation for can_withdraw:false, got %v", err)
+	}
 
 	// 4. device1 publishes legitimate rev 2 -> wins under master's slot.
 	r2 := admit(dev1Priv, protocol.UnsignedEvent{
@@ -598,24 +602,88 @@ func TestMIP10DelegationAndRevocationRecoveryFromMaxSafeInt(t *testing.T) {
 		Header:  map[string]any{"delegate": dev3Hex, "allowed_kinds": []any{int64(1)}},
 		Content: nil,
 	})
-	evDev3 := admit(dev3Priv, protocol.UnsignedEvent{
+	evDev3, _ := protocol.SignEvent(dev3Priv, protocol.UnsignedEvent{
 		Version: 1, CreatedAt: 1720000010, Kind: protocol.KindPublication,
 		Header:  map[string]any{"delegation": del3.ID, "publication": "report-1", "revision": int64(500), "status": "published"},
 		Content: "should not hijack master",
 	})
-	// Master's slot must STILL point to r3, not evDev3!
-	qOO, _ := st.QueryEvents(&protocol.QueryRequest{
-		Filters: []protocol.Filter{{Kinds: []int64{1}, Header: []protocol.HeaderCondition{{Path: "/publication", Op: "eq", Value: "report-1"}}}},
+	kvDev3, _ := protocol.ValidateEventKind(evDev3)
+	if _, err := st.AdmitEventValidated(evDev3, kvDev3, pol); !errors.Is(err, ErrUnauthorizedDelegation) {
+		t.Fatalf("expected ErrUnauthorizedDelegation for out-of-order revoked device3, got %v", err)
+	}
+}
+
+func TestMIP10RevocationSurvivesOver512FloodedRevisions(t *testing.T) {
+	now := time.Unix(1720000000, 0)
+	st, err := Open(Options{
+		Path:                        ":memory:",
+		MaxStorageBytes:             50 * 1024 * 1024,
+		MaxPublicationStates:        100,
+		PublicationTombstoneSeconds: 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	st.SetClock(func() time.Time { return now })
+
+	_, masterPriv, _ := ed25519.GenerateKey(nil)
+	devPub, devPriv, _ := ed25519.GenerateKey(nil)
+	devHex := hex.EncodeToString(devPub)
+	codec := cursor.NewCodec(st.CursorSecret(), "relay-test")
+	pol := protocol.KindPolicy{EventBytes: 65536}
+
+	admit := func(priv ed25519.PrivateKey, u protocol.UnsignedEvent) *protocol.Event {
+		ev, err := protocol.SignEvent(priv, u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kv, err := protocol.ValidateEventKind(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.AdmitEventValidated(ev, kv, pol); err != nil {
+			t.Fatal(err)
+		}
+		return ev
+	}
+
+	masterRev1 := admit(masterPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000000, Kind: protocol.KindPublication,
+		Header:  map[string]any{"publication": "flood-target", "revision": int64(1), "status": "published"},
+		Content: "master original",
+	})
+	del := admit(masterPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000001, Kind: protocol.KindDelegation,
+		Header:  map[string]any{"delegate": devHex, "allowed_kinds": []any{int64(1)}},
+		Content: nil,
+	})
+
+	// Compromised device floods 520 revisions (> old LIMIT 512) before revocation!
+	for r := int64(2); r <= 521; r++ {
+		admit(devPriv, protocol.UnsignedEvent{
+			Version: 1, CreatedAt: 1720000001 + r, Kind: protocol.KindPublication,
+			Header:  map[string]any{"delegation": del.ID, "publication": "flood-target", "revision": r, "status": "published"},
+			Content: fmt.Sprintf("spam %d", r),
+		})
+	}
+
+	// Revoke device -> SQL NOT EXISTS must skip all 520 revoked rows and restore masterRev1!
+	admit(masterPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720001000, Kind: protocol.KindRevocation,
+		Header:  map[string]any{"revoked_delegate": devHex},
+		Content: nil,
+	})
+
+	qRes, err := st.QueryEvents(&protocol.QueryRequest{
+		Filters: []protocol.Filter{{Kinds: []int64{1}, Header: []protocol.HeaderCondition{{Path: "/publication", Op: "eq", Value: "flood-target"}}}},
 		Limit:   10,
 		View:    "current",
-	}, QueryOptions{MaxResponseBytes: 1024 * 1024, MaxJSONDepth: 32, CursorTTLSeconds: 600, FilterHash: "r1"}, codec)
-	stillR3 := false
-	for _, raw := range qOO.Events {
-		if strings.Contains(string(raw), r3.ID) {
-			stillR3 = true
-		}
+	}, QueryOptions{MaxResponseBytes: 1024 * 1024, MaxJSONDepth: 32, CursorTTLSeconds: 600, FilterHash: "flood"}, codec)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !stillR3 {
-		t.Fatalf("out-of-order revoked device3 (%s) hijacked master's report-1", evDev3.ID)
+	if len(qRes.Events) != 1 || !strings.Contains(string(qRes.Events[0]), masterRev1.ID) {
+		t.Fatalf("expected masterRev1 restored after revoking 520 flooded revisions, got %d events", len(qRes.Events))
 	}
 }

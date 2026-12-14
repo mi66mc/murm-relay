@@ -188,6 +188,9 @@ func (c *Config) Validate() error {
 	if c.RelayID == "" {
 		return errors.New("relay_id is required")
 	}
+	if c.RelayPubkey != "" && !protocol.IsLowerHex(c.RelayPubkey, 64) {
+		return errors.New("relay_pubkey must be 64 lowercase hexadecimal characters")
+	}
 	if c.NetworkMode == "" {
 		c.NetworkMode = NetworkModeClearnet
 	}

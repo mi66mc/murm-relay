@@ -458,6 +458,20 @@ func TestTracks1And2EndToEndProfilesCommentsRelaysAndDelegation(t *testing.T) {
 		Header:  map[string]any{"revoked_delegation": del.ID},
 		Content: nil,
 	})
+
+	// Submitting another event using the revoked delegation MUST return 403 policy_rejected!
+	evRevoked, _ := protocol.SignEvent(devPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1_720_000_009, Kind: protocol.KindPublication,
+		Header:  map[string]any{"delegation": del.ID, "publication": "post-1", "revision": int64(3), "status": "published"},
+		Content: "after revocation",
+	})
+	recRev := httptest.NewRecorder()
+	reqRev := httptest.NewRequest(http.MethodPost, "/events", bytes.NewReader(evRevoked.Canonical))
+	reqRev.Header.Set("Content-Type", "application/json")
+	srv.ServeHTTP(recRev, reqRev)
+	if recRev.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 policy_rejected for revoked delegation, got %d: %s", recRev.Code, recRev.Body.String())
+	}
 }
 
 func TestAdaptivePoWTriggersOnBurstAndAcceptsMurmPow(t *testing.T) {
@@ -530,5 +544,36 @@ func TestAdaptivePoWTriggersOnBurstAndAcceptsMurmPow(t *testing.T) {
 	srv.ServeHTTP(rec3OK, req3OK)
 	if rec3OK.Code != http.StatusCreated {
 		t.Fatalf("resubmission with Murm-Pow expected 201, got %d: %s", rec3OK.Code, rec3OK.Body.String())
+	}
+
+	// Next window: 2 honest users hitting 422 + retrying with valid Murm-Pow (= 4 HTTP calls,
+	// but only 2 non-PoW attempts < threshold 3) MUST NOT escalate 8 -> 10!
+	now = now.Add(60 * time.Second)
+	for i, slug := range []string{"h1", "h2"} {
+		ev := makeEv(slug, 1_720_000_060+int64(i))
+		rec422 := httptest.NewRecorder()
+		req422 := httptest.NewRequest(http.MethodPost, "/events", bytes.NewReader(ev.Canonical))
+		req422.Header.Set("Content-Type", "application/json")
+		srv.ServeHTTP(rec422, req422)
+		if rec422.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("expected 422 for %s, got %d", slug, rec422.Code)
+		}
+		var p protocol.ProblemDetails
+		_ = json.Unmarshal(rec422.Body.Bytes(), &p)
+		n, err := protocol.MineSubmissionPoW(context.Background(), p.Challenge, ev.RawID, *p.RequiredBits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recOK := httptest.NewRecorder()
+		reqOK := httptest.NewRequest(http.MethodPost, "/events", bytes.NewReader(ev.Canonical))
+		reqOK.Header.Set("Content-Type", "application/json")
+		reqOK.Header.Set("Murm-Pow", p.Challenge+":"+n)
+		srv.ServeHTTP(recOK, reqOK)
+		if recOK.Code != http.StatusCreated {
+			t.Fatalf("retry for %s expected 201, got %d", slug, recOK.Code)
+		}
+	}
+	if bits := srv.CurrentPowBits(); bits != 8 {
+		t.Fatalf("honest Murm-Pow retries self-amplified difficulty from 8 to %d", bits)
 	}
 }

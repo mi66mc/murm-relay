@@ -123,6 +123,13 @@ func TestValidateRelayAnnouncementKind4AndRelayListKind5(t *testing.T) {
 		t.Fatal("expected stealth-https transport in kind 4 to be rejected")
 	}
 
+	// Reject private/link-local IPs in public kind 4 announcements (SSRF defense).
+	for _, badIP := range []string{"https://10.0.0.1", "https://192.168.1.5", "https://169.254.169.254"} {
+		if err := ValidateRelayTransportURL("https", badIP); err == nil {
+			t.Fatalf("expected private/link-local IP %s rejected", badIP)
+		}
+	}
+
 	// Valid kind 5 user relay list.
 	ev5, _ := SignEvent(priv, UnsignedEvent{
 		Version:   1,
@@ -163,19 +170,21 @@ func TestValidateDelegationKind6AndRevocationKind7(t *testing.T) {
 		t.Fatalf("valid kind 6 failed: kv=%+v err=%v", kv6, err)
 	}
 
-	// Transitive delegation (allowing kind 6 or 7) MUST be rejected.
-	evTrans, _ := SignEvent(masterPriv, UnsignedEvent{
-		Version:   1,
-		CreatedAt: 1710000001,
-		Kind:      KindDelegation,
-		Header: map[string]any{
-			"delegate":      devHex,
-			"allowed_kinds": []any{int64(1), int64(6)},
-		},
-		Content: nil,
-	})
-	if _, err := ValidateEventKind(evTrans); err == nil {
-		t.Fatal("expected transitive delegation of kind 6 to fail")
+	// Transitive delegation (allowing kind 4, 6, or 7) MUST be rejected.
+	for _, forbiddenKind := range []int64{4, 6, 7} {
+		evTrans, _ := SignEvent(masterPriv, UnsignedEvent{
+			Version:   1,
+			CreatedAt: 1710000001,
+			Kind:      KindDelegation,
+			Header: map[string]any{
+				"delegate":      devHex,
+				"allowed_kinds": []any{int64(1), forbiddenKind},
+			},
+			Content: nil,
+		})
+		if _, err := ValidateEventKind(evTrans); err == nil {
+			t.Fatalf("expected delegation of kind %d to fail", forbiddenKind)
+		}
 	}
 
 	// Self-delegation MUST be rejected.

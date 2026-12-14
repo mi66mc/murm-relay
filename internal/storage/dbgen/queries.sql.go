@@ -57,6 +57,48 @@ func (q *Queries) CountLowerRevisions(ctx context.Context, arg CountLowerRevisio
 	return count, err
 }
 
+const countNonRevokedLowerRevisions = `-- name: CountNonRevokedLowerRevisions :one
+SELECT COUNT(1)
+FROM events e
+WHERE e.logical_author = ?
+  AND e.kind = ?
+  AND e.publication = ?
+  AND e.id != ?
+  AND (e.max_retain_until IS NULL OR e.max_retain_until > ?)
+  AND (
+    e.signer = e.logical_author
+    OR NOT EXISTS (
+      SELECT 1 FROM revocations r
+      WHERE r.master = e.logical_author
+        AND (
+          (r.revoked_delegation IS NOT NULL AND e.delegation_id IS NOT NULL AND r.revoked_delegation = e.delegation_id)
+          OR (r.revoked_delegate IS NOT NULL AND r.revoked_delegate = e.signer)
+        )
+    )
+  )
+`
+
+type CountNonRevokedLowerRevisionsParams struct {
+	LogicalAuthor  string
+	Kind           int64
+	Publication    sql.NullString
+	ID             string
+	MaxRetainUntil sql.NullInt64
+}
+
+func (q *Queries) CountNonRevokedLowerRevisions(ctx context.Context, arg CountNonRevokedLowerRevisionsParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countNonRevokedLowerRevisions,
+		arg.LogicalAuthor,
+		arg.Kind,
+		arg.Publication,
+		arg.ID,
+		arg.MaxRetainUntil,
+	)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countPublicationStateExists = `-- name: CountPublicationStateExists :one
 SELECT COUNT(1)
 FROM publication_states
@@ -71,6 +113,20 @@ type CountPublicationStateExistsParams struct {
 
 func (q *Queries) CountPublicationStateExists(ctx context.Context, arg CountPublicationStateExistsParams) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countPublicationStateExists, arg.Signer, arg.Kind, arg.Publication)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countRevocationByDelegationID = `-- name: CountRevocationByDelegationID :one
+SELECT COUNT(1)
+FROM revocations
+WHERE revoked_delegation IS NOT NULL
+  AND revoked_delegation = ?
+`
+
+func (q *Queries) CountRevocationByDelegationID(ctx context.Context, revokedDelegation sql.NullString) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countRevocationByDelegationID, revokedDelegation)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -147,6 +203,63 @@ type DeletePublicationStateParams struct {
 func (q *Queries) DeletePublicationState(ctx context.Context, arg DeletePublicationStateParams) error {
 	_, err := q.db.ExecContext(ctx, deletePublicationState, arg.Signer, arg.Kind, arg.Publication)
 	return err
+}
+
+const getBestNonRevokedRevisionForSlot = `-- name: GetBestNonRevokedRevisionForSlot :one
+SELECT e.id, e.signer, e.delegation_id, e.revision, e.status, e.created_at
+FROM events e
+WHERE e.logical_author = ?
+  AND e.kind = ?
+  AND e.publication = ?
+  AND (e.max_retain_until IS NULL OR e.max_retain_until > ?)
+  AND (
+    e.signer = e.logical_author
+    OR NOT EXISTS (
+      SELECT 1 FROM revocations r
+      WHERE r.master = e.logical_author
+        AND (
+          (r.revoked_delegation IS NOT NULL AND e.delegation_id IS NOT NULL AND r.revoked_delegation = e.delegation_id)
+          OR (r.revoked_delegate IS NOT NULL AND r.revoked_delegate = e.signer)
+        )
+    )
+  )
+ORDER BY e.revision DESC, e.id DESC
+LIMIT 1
+`
+
+type GetBestNonRevokedRevisionForSlotParams struct {
+	LogicalAuthor  string
+	Kind           int64
+	Publication    sql.NullString
+	MaxRetainUntil sql.NullInt64
+}
+
+type GetBestNonRevokedRevisionForSlotRow struct {
+	ID           string
+	Signer       string
+	DelegationID sql.NullString
+	Revision     sql.NullInt64
+	Status       sql.NullString
+	CreatedAt    int64
+}
+
+func (q *Queries) GetBestNonRevokedRevisionForSlot(ctx context.Context, arg GetBestNonRevokedRevisionForSlotParams) (GetBestNonRevokedRevisionForSlotRow, error) {
+	row := q.db.QueryRowContext(ctx, getBestNonRevokedRevisionForSlot,
+		arg.LogicalAuthor,
+		arg.Kind,
+		arg.Publication,
+		arg.MaxRetainUntil,
+	)
+	var i GetBestNonRevokedRevisionForSlotRow
+	err := row.Scan(
+		&i.ID,
+		&i.Signer,
+		&i.DelegationID,
+		&i.Revision,
+		&i.Status,
+		&i.CreatedAt,
+	)
+	return i, err
 }
 
 const getDelegation = `-- name: GetDelegation :one
@@ -808,68 +921,6 @@ func (q *Queries) ListRawEventsAfterCursor(ctx context.Context, arg ListRawEvent
 	for rows.Next() {
 		var i ListRawEventsAfterCursorRow
 		if err := rows.Scan(&i.ID, &i.CreatedAt, &i.RawJson); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listServableRevisionsForSlot = `-- name: ListServableRevisionsForSlot :many
-SELECT id, signer, delegation_id, revision, status, created_at
-FROM events
-WHERE logical_author = ?
-  AND kind = ?
-  AND publication = ?
-  AND (max_retain_until IS NULL OR max_retain_until > ?)
-ORDER BY revision DESC, id DESC
-LIMIT 512
-`
-
-type ListServableRevisionsForSlotParams struct {
-	LogicalAuthor  string
-	Kind           int64
-	Publication    sql.NullString
-	MaxRetainUntil sql.NullInt64
-}
-
-type ListServableRevisionsForSlotRow struct {
-	ID           string
-	Signer       string
-	DelegationID sql.NullString
-	Revision     sql.NullInt64
-	Status       sql.NullString
-	CreatedAt    int64
-}
-
-func (q *Queries) ListServableRevisionsForSlot(ctx context.Context, arg ListServableRevisionsForSlotParams) ([]ListServableRevisionsForSlotRow, error) {
-	rows, err := q.db.QueryContext(ctx, listServableRevisionsForSlot,
-		arg.LogicalAuthor,
-		arg.Kind,
-		arg.Publication,
-		arg.MaxRetainUntil,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []ListServableRevisionsForSlotRow{}
-	for rows.Next() {
-		var i ListServableRevisionsForSlotRow
-		if err := rows.Scan(
-			&i.ID,
-			&i.Signer,
-			&i.DelegationID,
-			&i.Revision,
-			&i.Status,
-			&i.CreatedAt,
-		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

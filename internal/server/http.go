@@ -173,10 +173,25 @@ func (s *RelayServer) handleRelays(w http.ResponseWriter, r *http.Request) {
 		writeUnavailable(w, "Failed to list relay announcements.", 5)
 		return
 	}
+	// Bound serialized response size strictly within limits.response_bytes.
+	budget := s.cfg.Limits.ResponseBytes - 64
+	bounded := make([]json.RawMessage, 0, len(relays))
+	var used int64
+	for _, raw := range relays {
+		need := int64(len(raw)) + 1
+		if len(bounded) > 0 && used+need > budget {
+			break
+		}
+		if len(bounded) == 0 && need > budget {
+			break
+		}
+		bounded = append(bounded, raw)
+		used += need
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(protocol.RelaysResponse{Relays: relays})
+	_ = json.NewEncoder(w).Encode(protocol.RelaysResponse{Relays: bounded})
 }
 
 func (s *RelayServer) handleEvents(w http.ResponseWriter, r *http.Request) {
@@ -263,43 +278,50 @@ func (s *RelayServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Local admission policy: optional PoW (adaptive or fixed; header.pow OR Murm-Pow).
-	reqBits := s.adaptivePow.RecordPublishAttempt()
-	if reqBits > 0 {
-		powOK := protocol.CheckEventPoW(ev, reqBits)
-		if !powOK {
-			if hdr := r.Header.Get("Murm-Pow"); hdr != "" {
-				ch, nonce, perr := protocol.ParseMurmPowHeader(hdr)
-				if perr != nil {
-					writeProblem(w, http.StatusBadRequest, "invalid_request", "Invalid Murm-Pow header", perr.Error(), "")
-					return
-				}
-				if verr := s.challenges.VerifySubmission(ch, nonce, ev.RawID, reqBits); verr == nil {
-					powOK = true
-				}
-			}
-		}
-		if !powOK {
-			ch, exp := s.challenges.Issue(reqBits)
-			w.Header().Set("Content-Type", "application/problem+json")
-			w.Header().Set("Cache-Control", "no-store")
-			w.WriteHeader(http.StatusUnprocessableEntity)
-			_ = json.NewEncoder(w).Encode(protocol.ProblemDetails{
-				Type:               "urn:murm:problem:pow_required",
-				Title:              "Proof of work required",
-				Status:             http.StatusUnprocessableEntity,
-				Code:               "pow_required",
-				Detail:             fmt.Sprintf("Event requires at least %d leading zero bits (header.pow or Murm-Pow).", reqBits),
-				RequiredBits:       &reqBits,
-				Challenge:          ch,
-				ChallengeExpiresAt: &exp,
-			})
+	// Validate any supplied Murm-Pow header first so honest retries after 422 do not
+	// double-count toward adaptive escalation (avoiding a self-amplifying feedback loop).
+	curBits := s.adaptivePow.CurrentBits()
+	validMurmPow := false
+	if hdr := r.Header.Get("Murm-Pow"); hdr != "" {
+		ch, nonce, perr := protocol.ParseMurmPowHeader(hdr)
+		if perr != nil {
+			writeProblem(w, http.StatusBadRequest, "invalid_request", "Invalid Murm-Pow header", perr.Error(), "")
 			return
 		}
+		if curBits > 0 && s.challenges.VerifySubmission(ch, nonce, ev.RawID, curBits) == nil {
+			validMurmPow = true
+		}
+	}
+
+	reqBits := curBits
+	if !validMurmPow {
+		reqBits = s.adaptivePow.RecordPublishAttempt()
+	}
+
+	if reqBits > 0 && !validMurmPow && !protocol.CheckEventPoW(ev, reqBits) {
+		ch, exp := s.challenges.Issue(reqBits)
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_ = json.NewEncoder(w).Encode(protocol.ProblemDetails{
+			Type:               "urn:murm:problem:pow_required",
+			Title:              "Proof of work required",
+			Status:             http.StatusUnprocessableEntity,
+			Code:               "pow_required",
+			Detail:             fmt.Sprintf("Event requires at least %d leading zero bits (header.pow or Murm-Pow).", reqBits),
+			RequiredBits:       &reqBits,
+			Challenge:          ch,
+			ChallengeExpiresAt: &exp,
+		})
+		return
 	}
 
 	admit, err := s.store.AdmitEventValidated(ev, kv, effPolicy)
 	if err != nil {
 		switch {
+		case errors.Is(err, storage.ErrUnauthorizedDelegation):
+			writeProblem(w, http.StatusForbidden, "policy_rejected", "Policy rejected",
+				"Delegation is revoked or does not authorize this signer/kind/status.", "/header/delegation")
 		case errors.Is(err, storage.ErrPublicationStateBudgetFull):
 			writeProblem(w, http.StatusUnprocessableEntity, "limit_exceeded", "Limit exceeded",
 				"Active publication_states budget exhausted.", "")

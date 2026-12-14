@@ -20,6 +20,13 @@ func TestConfigInvariants(t *testing.T) {
 		t.Fatalf("expected response_bytes invariant error, got %v", err)
 	}
 
+	// Malformed relay_pubkey -> must fail at startup.
+	badPub := DefaultConfig()
+	badPub.RelayPubkey = "not-a-valid-pubkey"
+	if err := badPub.Validate(); err == nil || !strings.Contains(err.Error(), "relay_pubkey") {
+		t.Fatalf("expected relay_pubkey validation error, got %v", err)
+	}
+
 	// onion_only with peers but no tor_socks5_addr -> must fail (no direct clearnet outbound!).
 	onion := DefaultConfig()
 	onion.NetworkMode = NetworkModeOnionOnly

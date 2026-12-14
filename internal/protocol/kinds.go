@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 	"unicode/utf8"
@@ -382,8 +383,8 @@ func ValidateDelegation(ev *Event) (*DelegationMeta, error) {
 		if !ok || k < 0 {
 			return nil, fmt.Errorf("%w: allowed_kinds entries must be non-negative safe integers", ErrInvalidEvent)
 		}
-		if k == KindDelegation || k == KindRevocation {
-			return nil, fmt.Errorf("%w: transitive delegation of kind %d is forbidden", ErrInvalidEvent, k)
+		if k == KindRelayAnnouncement || k == KindDelegation || k == KindRevocation {
+			return nil, fmt.Errorf("%w: delegation of kind %d is forbidden", ErrInvalidEvent, k)
 		}
 		if _, dup := seen[k]; dup {
 			return nil, fmt.Errorf("%w: duplicate kind %d in allowed_kinds", ErrInvalidEvent, k)
@@ -531,6 +532,11 @@ func ValidateRelayTransportURL(trType, rawURL string) error {
 		return fmt.Errorf("%w: transport url must not contain credentials, query, or fragment", ErrInvalidEvent)
 	}
 	host := strings.ToLower(u.Hostname())
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return fmt.Errorf("%w: transport url must not target private or link-local IP %q", ErrInvalidEvent, host)
+		}
+	}
 	switch trType {
 	case "https":
 		isLoopback := host == "127.0.0.1" || host == "localhost" || host == "::1"

@@ -263,7 +263,7 @@ func (w *Worker) SyncPeerOnce(ctx context.Context, peer string) (SyncStats, erro
 		for _, item := range toAdmit {
 			admit, aerr := w.store.AdmitEventValidated(item.ev, item.kv, item.policy)
 			if aerr != nil {
-				if errors.Is(aerr, storage.ErrPublicationStateBudgetFull) {
+				if errors.Is(aerr, storage.ErrPublicationStateBudgetFull) || errors.Is(aerr, storage.ErrUnauthorizedDelegation) {
 					stats.PolicySkip++
 					continue
 				}

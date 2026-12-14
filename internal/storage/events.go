@@ -219,23 +219,32 @@ func (s *Store) AdmitEventValidated(ev *protocol.Event, kv *protocol.KindValidat
 func (s *Store) resolveDelegationTx(ctx context.Context, qtx *dbgen.Queries, deviceSigner string, kind int64, status, delegationID string) (string, bool, error) {
 	del, err := qtx.GetDelegation(ctx, delegationID)
 	if errors.Is(err, sql.ErrNoRows) {
+		// Out-of-order revocation check: if this delegation_id is already revoked, reject immediately.
+		revByID, rerr := qtx.CountRevocationByDelegationID(ctx, sql.NullString{String: delegationID, Valid: true})
+		if rerr != nil {
+			return "", false, rerr
+		}
+		if revByID > 0 {
+			return "", false, ErrUnauthorizedDelegation
+		}
+		// Unknown grant (out-of-order arrival): fail safe without attributing to any master.
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, err
 	}
 	if del.Delegate != deviceSigner {
-		return "", false, nil
+		return "", false, ErrUnauthorizedDelegation
 	}
 	if status == "withdrawn" && del.CanWithdraw == 0 {
-		return "", false, nil
+		return "", false, ErrUnauthorizedDelegation
 	}
 	var allowed []int64
 	if err := json.Unmarshal([]byte(del.AllowedKindsJson), &allowed); err != nil {
-		return "", false, nil
+		return "", false, ErrUnauthorizedDelegation
 	}
 	if !slices.Contains(allowed, kind) {
-		return "", false, nil
+		return "", false, ErrUnauthorizedDelegation
 	}
 	revCount, err := qtx.CountRevocationMatch(ctx, dbgen.CountRevocationMatchParams{
 		Master:            del.Master,
@@ -246,7 +255,7 @@ func (s *Store) resolveDelegationTx(ctx context.Context, qtx *dbgen.Queries, dev
 		return "", false, err
 	}
 	if revCount > 0 {
-		return "", false, nil
+		return "", false, ErrUnauthorizedDelegation
 	}
 	return del.Master, true, nil
 }
@@ -313,57 +322,38 @@ func (s *Store) applyRevocationTx(ctx context.Context, qtx *dbgen.Queries, ev *p
 
 	nowNull := sql.NullInt64{Int64: now, Valid: true}
 	for _, slot := range affected {
-		candidates, err := qtx.ListServableRevisionsForSlot(ctx, dbgen.ListServableRevisionsForSlotParams{
+		pubNull := sql.NullString{String: slot.Publication, Valid: true}
+		winner, err := qtx.GetBestNonRevokedRevisionForSlot(ctx, dbgen.GetBestNonRevokedRevisionForSlotParams{
 			LogicalAuthor:  slot.Signer,
 			Kind:           slot.Kind,
-			Publication:    sql.NullString{String: slot.Publication, Valid: true},
+			Publication:    pubNull,
 			MaxRetainUntil: nowNull,
 		})
+		if errors.Is(err, sql.ErrNoRows) {
+			// No non-revoked revisions exist for this slot -> clear the compromised state
+			// so master or a new delegate can cleanly publish or restore.
+			if derr := qtx.DeletePublicationState(ctx, dbgen.DeletePublicationStateParams{
+				Signer:      slot.Signer,
+				Kind:        slot.Kind,
+				Publication: slot.Publication,
+			}); derr != nil {
+				return derr
+			}
+			continue
+		}
 		if err != nil {
 			return err
 		}
 
-		// Filter out every revision signed by a revoked delegation/delegate under master.
-		var winner *dbgen.ListServableRevisionsForSlotRow
-		var nonRevokedLower int64
-		for i := range candidates {
-			c := candidates[i]
-			if c.Signer != slot.Signer {
-				delID := ""
-				if c.DelegationID.Valid {
-					delID = c.DelegationID.String
-				}
-				revCount, rerr := qtx.CountRevocationMatch(ctx, dbgen.CountRevocationMatchParams{
-					Master:            slot.Signer,
-					RevokedDelegation: sql.NullString{String: delID, Valid: delID != ""},
-					RevokedDelegate:   sql.NullString{String: c.Signer, Valid: true},
-				})
-				if rerr != nil {
-					return rerr
-				}
-				if revCount > 0 {
-					continue
-				}
-			}
-			if winner == nil {
-				cp := c
-				winner = &cp
-			} else {
-				nonRevokedLower++
-			}
-		}
-
-		if winner == nil {
-			// No non-revoked revisions exist for this slot -> clear the compromised state
-			// so master or a new delegate can cleanly publish or restore.
-			if err := qtx.DeletePublicationState(ctx, dbgen.DeletePublicationStateParams{
-				Signer:      slot.Signer,
-				Kind:        slot.Kind,
-				Publication: slot.Publication,
-			}); err != nil {
-				return err
-			}
-			continue
+		nonRevokedLower, err := qtx.CountNonRevokedLowerRevisions(ctx, dbgen.CountNonRevokedLowerRevisionsParams{
+			LogicalAuthor:  slot.Signer,
+			Kind:           slot.Kind,
+			Publication:    pubNull,
+			ID:             winner.ID,
+			MaxRetainUntil: nowNull,
+		})
+		if err != nil {
+			return err
 		}
 
 		if err := qtx.UpdatePublicationStateWinner(ctx, dbgen.UpdatePublicationStateWinnerParams{
