@@ -8,15 +8,29 @@ import (
 	"database/sql"
 )
 
+type Delegation struct {
+	DelegationID     string
+	Master           string
+	Delegate         string
+	AllowedKindsJson string
+	CanWithdraw      int64
+	NotBefore        sql.NullInt64
+	NotAfter         sql.NullInt64
+	CreatedAt        int64
+}
+
 type Event struct {
 	AdmissionSeq   int64
 	ID             string
 	Signer         string
+	LogicalAuthor  string
+	DelegationID   sql.NullString
 	Kind           int64
 	CreatedAt      int64
 	AdmittedAt     int64
 	RetainUntil    sql.NullInt64
 	MaxRetainUntil sql.NullInt64
+	ExpiresAt      sql.NullInt64
 	Publication    sql.NullString
 	Revision       sql.NullInt64
 	Status         sql.NullString
@@ -44,7 +58,17 @@ type PublicationState struct {
 	WinStatus          string
 	WinCreatedAt       int64
 	WinServable        int64
+	WinSigner          string
+	WinDelegationID    sql.NullString
 	LowerRetainedCount int64
 	TombstoneExpiresAt sql.NullInt64
 	UpdatedAt          int64
+}
+
+type Revocation struct {
+	RevocationID      string
+	Master            string
+	RevokedDelegation sql.NullString
+	RevokedDelegate   sql.NullString
+	AdmittedAt        int64
 }

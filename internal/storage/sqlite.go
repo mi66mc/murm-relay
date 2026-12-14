@@ -69,6 +69,11 @@ func Open(opts Options) (*Store, error) {
 	// Single-writer connection pool prevents SQLITE_BUSY contention on WAL writes.
 	db.SetMaxOpenConns(1)
 
+	if err := migrateLegacySchema(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate legacy schema: %w", err)
+	}
+
 	if _, err := db.Exec(schemaSQL); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
@@ -142,4 +147,75 @@ func loadOrInitMeta(ctx context.Context, q *dbgen.Queries) (string, []byte, erro
 		return "", nil, err
 	}
 	return epoch, secret, nil
+}
+
+// migrateLegacySchema upgrades pre-MIP-10/MIP-06 SQLite databases in place before
+// schema.sql creates new tables and indexes.
+func migrateLegacySchema(db *sql.DB) error {
+	evCols, err := tableColumns(db, "events")
+	if err != nil {
+		return err
+	}
+	if len(evCols) > 0 {
+		if !evCols["logical_author"] {
+			if _, err := db.Exec(`ALTER TABLE events ADD COLUMN logical_author TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+			if _, err := db.Exec(`UPDATE events SET logical_author = signer WHERE logical_author = ''`); err != nil {
+				return err
+			}
+		}
+		if !evCols["delegation_id"] {
+			if _, err := db.Exec(`ALTER TABLE events ADD COLUMN delegation_id TEXT`); err != nil {
+				return err
+			}
+		}
+		if !evCols["expires_at"] {
+			if _, err := db.Exec(`ALTER TABLE events ADD COLUMN expires_at INTEGER`); err != nil {
+				return err
+			}
+		}
+	}
+
+	psCols, err := tableColumns(db, "publication_states")
+	if err != nil {
+		return err
+	}
+	if len(psCols) > 0 {
+		if !psCols["win_signer"] {
+			if _, err := db.Exec(`ALTER TABLE publication_states ADD COLUMN win_signer TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+			if _, err := db.Exec(`UPDATE publication_states SET win_signer = signer WHERE win_signer = ''`); err != nil {
+				return err
+			}
+		}
+		if !psCols["win_delegation_id"] {
+			if _, err := db.Exec(`ALTER TABLE publication_states ADD COLUMN win_delegation_id TEXT`); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func tableColumns(db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		cols[name] = true
+	}
+	return cols, rows.Err()
 }

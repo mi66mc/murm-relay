@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 
@@ -94,4 +95,30 @@ func (s *Store) ExportBundle(w io.Writer, maxJSONDepth int) (int, error) {
 	}
 
 	return exported, nil
+}
+
+// ListActiveRelayAnnouncements returns active, non-expired, published kind 4
+// signed relay announcements for MIP-06 GET /relays.
+func (s *Store) ListActiveRelayAnnouncements(limit int64) ([]json.RawMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	nowNull := sql.NullInt64{Int64: s.nowFn().Unix(), Valid: true}
+	rows, err := s.q.ListActiveRelayAnnouncements(context.Background(), dbgen.ListActiveRelayAnnouncementsParams{
+		MaxRetainUntil: nowNull,
+		ExpiresAt:      nowNull,
+		Limit:          limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]json.RawMessage, len(rows))
+	for i, raw := range rows {
+		cp := append([]byte(nil), raw...)
+		out[i] = json.RawMessage(cp)
+	}
+	return out, nil
 }

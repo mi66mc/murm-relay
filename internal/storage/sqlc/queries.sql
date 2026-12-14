@@ -22,15 +22,15 @@ FROM events;
 
 -- name: InsertEvent :one
 INSERT INTO events (
-	id, signer, kind, created_at, admitted_at,
-	retain_until, max_retain_until,
+	id, signer, logical_author, delegation_id, kind, created_at, admitted_at,
+	retain_until, max_retain_until, expires_at,
 	publication, revision, status,
 	raw_json, size_bytes
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 RETURNING admission_seq;
 
 -- name: ListAffectedExpiringPublications :many
-SELECT DISTINCT signer, kind, publication
+SELECT DISTINCT logical_author, kind, publication
 FROM events
 WHERE max_retain_until IS NOT NULL
   AND max_retain_until <= ?
@@ -43,7 +43,8 @@ WHERE max_retain_until IS NOT NULL
 
 -- name: GetPublicationState :one
 SELECT win_revision, win_id, win_status, win_created_at,
-       win_servable, lower_retained_count, tombstone_expires_at
+       win_servable, win_signer, win_delegation_id,
+       lower_retained_count, tombstone_expires_at
 FROM publication_states
 WHERE signer = ? AND kind = ? AND publication = ?;
 
@@ -53,7 +54,7 @@ SELECT COUNT(1) FROM events WHERE id = ?;
 -- name: CountLowerRevisions :one
 SELECT COUNT(1)
 FROM events
-WHERE signer = ? AND kind = ? AND publication = ? AND id != ?;
+WHERE logical_author = ? AND kind = ? AND publication = ? AND id != ?;
 
 -- name: UpdatePublicationStateSweep :exec
 UPDATE publication_states
@@ -93,8 +94,9 @@ WHERE signer = ? AND kind = ? AND publication = ?;
 INSERT INTO publication_states (
 	signer, kind, publication,
 	win_revision, win_id, win_status, win_created_at,
-	win_servable, lower_retained_count, tombstone_expires_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?);
+	win_servable, win_signer, win_delegation_id,
+	lower_retained_count, tombstone_expires_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, NULL, ?);
 
 -- name: UpdatePublicationStateWinner :exec
 UPDATE publication_states
@@ -103,6 +105,8 @@ SET win_revision = ?,
     win_status = ?,
     win_created_at = ?,
     win_servable = 1,
+    win_signer = ?,
+    win_delegation_id = ?,
     lower_retained_count = ?,
     tombstone_expires_at = NULL,
     updated_at = ?
@@ -186,3 +190,60 @@ ON CONFLICT(peer_url) DO UPDATE SET
 -- name: DeletePeerSyncCursor :exec
 DELETE FROM peer_sync_cursors
 WHERE peer_url = ?;
+
+-- name: ListActiveRelayAnnouncements :many
+SELECT e.raw_json
+FROM publication_states ps
+JOIN events e ON e.id = ps.win_id
+WHERE ps.kind = 4
+  AND ps.win_servable = 1
+  AND ps.win_status = 'published'
+  AND (e.max_retain_until IS NULL OR e.max_retain_until > ?)
+  AND (e.expires_at IS NOT NULL AND e.expires_at > ?)
+ORDER BY ps.win_created_at DESC, ps.win_id DESC
+LIMIT ?;
+
+-- name: InsertDelegation :exec
+INSERT OR IGNORE INTO delegations (
+	delegation_id, master, delegate, allowed_kinds_json,
+	can_withdraw, not_before, not_after, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: GetDelegation :one
+SELECT delegation_id, master, delegate, allowed_kinds_json,
+       can_withdraw, not_before, not_after, created_at
+FROM delegations
+WHERE delegation_id = ?;
+
+-- name: InsertRevocation :exec
+INSERT OR IGNORE INTO revocations (
+	revocation_id, master, revoked_delegation, revoked_delegate, admitted_at
+) VALUES (?, ?, ?, ?, ?);
+
+-- name: CountRevocationMatch :one
+SELECT COUNT(1)
+FROM revocations
+WHERE master = ?
+  AND (
+    (revoked_delegation IS NOT NULL AND revoked_delegation = ?)
+    OR (revoked_delegate IS NOT NULL AND revoked_delegate = ?)
+  );
+
+-- name: ListPubStatesByRevokedGrant :many
+SELECT signer, kind, publication
+FROM publication_states
+WHERE signer = ?
+  AND (
+    (? != '' AND win_delegation_id = ?)
+    OR (? != '' AND win_signer = ?)
+  );
+
+-- name: ListServableRevisionsForSlot :many
+SELECT id, signer, delegation_id, revision, status, created_at
+FROM events
+WHERE logical_author = ?
+  AND kind = ?
+  AND publication = ?
+  AND (max_retain_until IS NULL OR max_retain_until > ?)
+ORDER BY revision DESC, id DESC
+LIMIT 512;

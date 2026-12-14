@@ -35,19 +35,19 @@ func (q *Queries) CountEventByID(ctx context.Context, id string) (int64, error) 
 const countLowerRevisions = `-- name: CountLowerRevisions :one
 SELECT COUNT(1)
 FROM events
-WHERE signer = ? AND kind = ? AND publication = ? AND id != ?
+WHERE logical_author = ? AND kind = ? AND publication = ? AND id != ?
 `
 
 type CountLowerRevisionsParams struct {
-	Signer      string
-	Kind        int64
-	Publication sql.NullString
-	ID          string
+	LogicalAuthor string
+	Kind          int64
+	Publication   sql.NullString
+	ID            string
 }
 
 func (q *Queries) CountLowerRevisions(ctx context.Context, arg CountLowerRevisionsParams) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countLowerRevisions,
-		arg.Signer,
+		arg.LogicalAuthor,
 		arg.Kind,
 		arg.Publication,
 		arg.ID,
@@ -71,6 +71,29 @@ type CountPublicationStateExistsParams struct {
 
 func (q *Queries) CountPublicationStateExists(ctx context.Context, arg CountPublicationStateExistsParams) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countPublicationStateExists, arg.Signer, arg.Kind, arg.Publication)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countRevocationMatch = `-- name: CountRevocationMatch :one
+SELECT COUNT(1)
+FROM revocations
+WHERE master = ?
+  AND (
+    (revoked_delegation IS NOT NULL AND revoked_delegation = ?)
+    OR (revoked_delegate IS NOT NULL AND revoked_delegate = ?)
+  )
+`
+
+type CountRevocationMatchParams struct {
+	Master            string
+	RevokedDelegation sql.NullString
+	RevokedDelegate   sql.NullString
+}
+
+func (q *Queries) CountRevocationMatch(ctx context.Context, arg CountRevocationMatchParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countRevocationMatch, arg.Master, arg.RevokedDelegation, arg.RevokedDelegate)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -126,6 +149,29 @@ func (q *Queries) DeletePublicationState(ctx context.Context, arg DeletePublicat
 	return err
 }
 
+const getDelegation = `-- name: GetDelegation :one
+SELECT delegation_id, master, delegate, allowed_kinds_json,
+       can_withdraw, not_before, not_after, created_at
+FROM delegations
+WHERE delegation_id = ?
+`
+
+func (q *Queries) GetDelegation(ctx context.Context, delegationID string) (Delegation, error) {
+	row := q.db.QueryRowContext(ctx, getDelegation, delegationID)
+	var i Delegation
+	err := row.Scan(
+		&i.DelegationID,
+		&i.Master,
+		&i.Delegate,
+		&i.AllowedKindsJson,
+		&i.CanWithdraw,
+		&i.NotBefore,
+		&i.NotAfter,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getMeta = `-- name: GetMeta :one
 SELECT value FROM meta WHERE key = ?
 `
@@ -173,7 +219,8 @@ func (q *Queries) GetPeerSyncCursor(ctx context.Context, peerUrl string) (string
 
 const getPublicationState = `-- name: GetPublicationState :one
 SELECT win_revision, win_id, win_status, win_created_at,
-       win_servable, lower_retained_count, tombstone_expires_at
+       win_servable, win_signer, win_delegation_id,
+       lower_retained_count, tombstone_expires_at
 FROM publication_states
 WHERE signer = ? AND kind = ? AND publication = ?
 `
@@ -190,6 +237,8 @@ type GetPublicationStateRow struct {
 	WinStatus          string
 	WinCreatedAt       int64
 	WinServable        int64
+	WinSigner          string
+	WinDelegationID    sql.NullString
 	LowerRetainedCount int64
 	TombstoneExpiresAt sql.NullInt64
 }
@@ -203,6 +252,8 @@ func (q *Queries) GetPublicationState(ctx context.Context, arg GetPublicationSta
 		&i.WinStatus,
 		&i.WinCreatedAt,
 		&i.WinServable,
+		&i.WinSigner,
+		&i.WinDelegationID,
 		&i.LowerRetainedCount,
 		&i.TombstoneExpiresAt,
 	)
@@ -286,24 +337,59 @@ func (q *Queries) IncrementPublicationLowerCount(ctx context.Context, arg Increm
 	return err
 }
 
+const insertDelegation = `-- name: InsertDelegation :exec
+INSERT OR IGNORE INTO delegations (
+	delegation_id, master, delegate, allowed_kinds_json,
+	can_withdraw, not_before, not_after, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+`
+
+type InsertDelegationParams struct {
+	DelegationID     string
+	Master           string
+	Delegate         string
+	AllowedKindsJson string
+	CanWithdraw      int64
+	NotBefore        sql.NullInt64
+	NotAfter         sql.NullInt64
+	CreatedAt        int64
+}
+
+func (q *Queries) InsertDelegation(ctx context.Context, arg InsertDelegationParams) error {
+	_, err := q.db.ExecContext(ctx, insertDelegation,
+		arg.DelegationID,
+		arg.Master,
+		arg.Delegate,
+		arg.AllowedKindsJson,
+		arg.CanWithdraw,
+		arg.NotBefore,
+		arg.NotAfter,
+		arg.CreatedAt,
+	)
+	return err
+}
+
 const insertEvent = `-- name: InsertEvent :one
 INSERT INTO events (
-	id, signer, kind, created_at, admitted_at,
-	retain_until, max_retain_until,
+	id, signer, logical_author, delegation_id, kind, created_at, admitted_at,
+	retain_until, max_retain_until, expires_at,
 	publication, revision, status,
 	raw_json, size_bytes
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 RETURNING admission_seq
 `
 
 type InsertEventParams struct {
 	ID             string
 	Signer         string
+	LogicalAuthor  string
+	DelegationID   sql.NullString
 	Kind           int64
 	CreatedAt      int64
 	AdmittedAt     int64
 	RetainUntil    sql.NullInt64
 	MaxRetainUntil sql.NullInt64
+	ExpiresAt      sql.NullInt64
 	Publication    sql.NullString
 	Revision       sql.NullInt64
 	Status         sql.NullString
@@ -315,11 +401,14 @@ func (q *Queries) InsertEvent(ctx context.Context, arg InsertEventParams) (int64
 	row := q.db.QueryRowContext(ctx, insertEvent,
 		arg.ID,
 		arg.Signer,
+		arg.LogicalAuthor,
+		arg.DelegationID,
 		arg.Kind,
 		arg.CreatedAt,
 		arg.AdmittedAt,
 		arg.RetainUntil,
 		arg.MaxRetainUntil,
+		arg.ExpiresAt,
 		arg.Publication,
 		arg.Revision,
 		arg.Status,
@@ -349,19 +438,22 @@ const insertPublicationState = `-- name: InsertPublicationState :exec
 INSERT INTO publication_states (
 	signer, kind, publication,
 	win_revision, win_id, win_status, win_created_at,
-	win_servable, lower_retained_count, tombstone_expires_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?)
+	win_servable, win_signer, win_delegation_id,
+	lower_retained_count, tombstone_expires_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, NULL, ?)
 `
 
 type InsertPublicationStateParams struct {
-	Signer       string
-	Kind         int64
-	Publication  string
-	WinRevision  int64
-	WinID        string
-	WinStatus    string
-	WinCreatedAt int64
-	UpdatedAt    int64
+	Signer          string
+	Kind            int64
+	Publication     string
+	WinRevision     int64
+	WinID           string
+	WinStatus       string
+	WinCreatedAt    int64
+	WinSigner       string
+	WinDelegationID sql.NullString
+	UpdatedAt       int64
 }
 
 func (q *Queries) InsertPublicationState(ctx context.Context, arg InsertPublicationStateParams) error {
@@ -373,13 +465,82 @@ func (q *Queries) InsertPublicationState(ctx context.Context, arg InsertPublicat
 		arg.WinID,
 		arg.WinStatus,
 		arg.WinCreatedAt,
+		arg.WinSigner,
+		arg.WinDelegationID,
 		arg.UpdatedAt,
 	)
 	return err
 }
 
+const insertRevocation = `-- name: InsertRevocation :exec
+INSERT OR IGNORE INTO revocations (
+	revocation_id, master, revoked_delegation, revoked_delegate, admitted_at
+) VALUES (?, ?, ?, ?, ?)
+`
+
+type InsertRevocationParams struct {
+	RevocationID      string
+	Master            string
+	RevokedDelegation sql.NullString
+	RevokedDelegate   sql.NullString
+	AdmittedAt        int64
+}
+
+func (q *Queries) InsertRevocation(ctx context.Context, arg InsertRevocationParams) error {
+	_, err := q.db.ExecContext(ctx, insertRevocation,
+		arg.RevocationID,
+		arg.Master,
+		arg.RevokedDelegation,
+		arg.RevokedDelegate,
+		arg.AdmittedAt,
+	)
+	return err
+}
+
+const listActiveRelayAnnouncements = `-- name: ListActiveRelayAnnouncements :many
+SELECT e.raw_json
+FROM publication_states ps
+JOIN events e ON e.id = ps.win_id
+WHERE ps.kind = 4
+  AND ps.win_servable = 1
+  AND ps.win_status = 'published'
+  AND (e.max_retain_until IS NULL OR e.max_retain_until > ?)
+  AND (e.expires_at IS NOT NULL AND e.expires_at > ?)
+ORDER BY ps.win_created_at DESC, ps.win_id DESC
+LIMIT ?
+`
+
+type ListActiveRelayAnnouncementsParams struct {
+	MaxRetainUntil sql.NullInt64
+	ExpiresAt      sql.NullInt64
+	Limit          int64
+}
+
+func (q *Queries) ListActiveRelayAnnouncements(ctx context.Context, arg ListActiveRelayAnnouncementsParams) ([][]byte, error) {
+	rows, err := q.db.QueryContext(ctx, listActiveRelayAnnouncements, arg.MaxRetainUntil, arg.ExpiresAt, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := [][]byte{}
+	for rows.Next() {
+		var raw_json []byte
+		if err := rows.Scan(&raw_json); err != nil {
+			return nil, err
+		}
+		items = append(items, raw_json)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAffectedExpiringPublications = `-- name: ListAffectedExpiringPublications :many
-SELECT DISTINCT signer, kind, publication
+SELECT DISTINCT logical_author, kind, publication
 FROM events
 WHERE max_retain_until IS NOT NULL
   AND max_retain_until <= ?
@@ -387,9 +548,9 @@ WHERE max_retain_until IS NOT NULL
 `
 
 type ListAffectedExpiringPublicationsRow struct {
-	Signer      string
-	Kind        int64
-	Publication sql.NullString
+	LogicalAuthor string
+	Kind          int64
+	Publication   sql.NullString
 }
 
 func (q *Queries) ListAffectedExpiringPublications(ctx context.Context, maxRetainUntil sql.NullInt64) ([]ListAffectedExpiringPublicationsRow, error) {
@@ -401,7 +562,7 @@ func (q *Queries) ListAffectedExpiringPublications(ctx context.Context, maxRetai
 	items := []ListAffectedExpiringPublicationsRow{}
 	for rows.Next() {
 		var i ListAffectedExpiringPublicationsRow
-		if err := rows.Scan(&i.Signer, &i.Kind, &i.Publication); err != nil {
+		if err := rows.Scan(&i.LogicalAuthor, &i.Kind, &i.Publication); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -513,6 +674,59 @@ func (q *Queries) ListCurrentEventsAfterCursor(ctx context.Context, arg ListCurr
 	return items, nil
 }
 
+const listPubStatesByRevokedGrant = `-- name: ListPubStatesByRevokedGrant :many
+SELECT signer, kind, publication
+FROM publication_states
+WHERE signer = ?
+  AND (
+    (? != '' AND win_delegation_id = ?)
+    OR (? != '' AND win_signer = ?)
+  )
+`
+
+type ListPubStatesByRevokedGrantParams struct {
+	Signer          string
+	Column2         interface{}
+	WinDelegationID sql.NullString
+	Column4         interface{}
+	WinSigner       string
+}
+
+type ListPubStatesByRevokedGrantRow struct {
+	Signer      string
+	Kind        int64
+	Publication string
+}
+
+func (q *Queries) ListPubStatesByRevokedGrant(ctx context.Context, arg ListPubStatesByRevokedGrantParams) ([]ListPubStatesByRevokedGrantRow, error) {
+	rows, err := q.db.QueryContext(ctx, listPubStatesByRevokedGrant,
+		arg.Signer,
+		arg.Column2,
+		arg.WinDelegationID,
+		arg.Column4,
+		arg.WinSigner,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListPubStatesByRevokedGrantRow{}
+	for rows.Next() {
+		var i ListPubStatesByRevokedGrantRow
+		if err := rows.Scan(&i.Signer, &i.Kind, &i.Publication); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRawEvents = `-- name: ListRawEvents :many
 SELECT id, created_at, raw_json
 FROM events
@@ -594,6 +808,68 @@ func (q *Queries) ListRawEventsAfterCursor(ctx context.Context, arg ListRawEvent
 	for rows.Next() {
 		var i ListRawEventsAfterCursorRow
 		if err := rows.Scan(&i.ID, &i.CreatedAt, &i.RawJson); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listServableRevisionsForSlot = `-- name: ListServableRevisionsForSlot :many
+SELECT id, signer, delegation_id, revision, status, created_at
+FROM events
+WHERE logical_author = ?
+  AND kind = ?
+  AND publication = ?
+  AND (max_retain_until IS NULL OR max_retain_until > ?)
+ORDER BY revision DESC, id DESC
+LIMIT 512
+`
+
+type ListServableRevisionsForSlotParams struct {
+	LogicalAuthor  string
+	Kind           int64
+	Publication    sql.NullString
+	MaxRetainUntil sql.NullInt64
+}
+
+type ListServableRevisionsForSlotRow struct {
+	ID           string
+	Signer       string
+	DelegationID sql.NullString
+	Revision     sql.NullInt64
+	Status       sql.NullString
+	CreatedAt    int64
+}
+
+func (q *Queries) ListServableRevisionsForSlot(ctx context.Context, arg ListServableRevisionsForSlotParams) ([]ListServableRevisionsForSlotRow, error) {
+	rows, err := q.db.QueryContext(ctx, listServableRevisionsForSlot,
+		arg.LogicalAuthor,
+		arg.Kind,
+		arg.Publication,
+		arg.MaxRetainUntil,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListServableRevisionsForSlotRow{}
+	for rows.Next() {
+		var i ListServableRevisionsForSlotRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Signer,
+			&i.DelegationID,
+			&i.Revision,
+			&i.Status,
+			&i.CreatedAt,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -749,6 +1025,8 @@ SET win_revision = ?,
     win_status = ?,
     win_created_at = ?,
     win_servable = 1,
+    win_signer = ?,
+    win_delegation_id = ?,
     lower_retained_count = ?,
     tombstone_expires_at = NULL,
     updated_at = ?
@@ -760,6 +1038,8 @@ type UpdatePublicationStateWinnerParams struct {
 	WinID              string
 	WinStatus          string
 	WinCreatedAt       int64
+	WinSigner          string
+	WinDelegationID    sql.NullString
 	LowerRetainedCount int64
 	UpdatedAt          int64
 	Signer             string
@@ -773,6 +1053,8 @@ func (q *Queries) UpdatePublicationStateWinner(ctx context.Context, arg UpdatePu
 		arg.WinID,
 		arg.WinStatus,
 		arg.WinCreatedAt,
+		arg.WinSigner,
+		arg.WinDelegationID,
 		arg.LowerRetainedCount,
 		arg.UpdatedAt,
 		arg.Signer,

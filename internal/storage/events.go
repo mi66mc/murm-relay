@@ -3,8 +3,10 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/mi66mc/murm-relay/internal/protocol"
 	"github.com/mi66mc/murm-relay/internal/storage/dbgen"
@@ -57,10 +59,25 @@ func (s *Store) GetEvent(id string) ([]byte, *int64, error) {
 	return row.RawJson, nullInt64Ptr(row.RetainUntil), nil
 }
 
-// AdmitEvent atomically stores a verified event, records admission order, and
-// updates 3-state publication_states (reclaiming orphan tombstones before
-// rejecting under budget pressure).
+// AdmitEvent is a convenience wrapper around AdmitEventValidated for kind 1 publications.
 func (s *Store) AdmitEvent(ev *protocol.Event, pubMeta *protocol.PublicationMeta, policy protocol.KindPolicy) (*AdmitResult, error) {
+	var kv *protocol.KindValidation
+	if pubMeta != nil {
+		kv = &protocol.KindValidation{
+			Entity: &protocol.EntityMeta{
+				Slot:     pubMeta.Publication,
+				Revision: pubMeta.Revision,
+				Status:   pubMeta.Status,
+			},
+		}
+	}
+	return s.AdmitEventValidated(ev, kv, policy)
+}
+
+// AdmitEventValidated atomically stores a verified event, records admission order,
+// updates 3-state revision tracking across kinds 0/1/2/4/5, and enforces MIP-10
+// delegation grants and revocation-safe recomputation.
+func (s *Store) AdmitEventValidated(ev *protocol.Event, kv *protocol.KindValidation, policy protocol.KindPolicy) (*AdmitResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -117,14 +134,33 @@ func (s *Store) AdmitEvent(ev *protocol.Event, pubMeta *protocol.PublicationMeta
 		maxRetainNull = sql.NullInt64{Int64: now + *policy.MaxRetentionSeconds, Valid: true}
 	}
 
+	logicalAuthor := ev.Signer
+	var delIDNull sql.NullString
+	var expNull sql.NullInt64
 	var pubNull, statusNull sql.NullString
 	var revNull sql.NullInt64
-	if pubMeta != nil {
-		pubNull = sql.NullString{String: pubMeta.Publication, Valid: true}
-		revNull = sql.NullInt64{Int64: pubMeta.Revision, Valid: true}
-		statusNull = sql.NullString{String: pubMeta.Status, Valid: true}
 
-		if err := s.ensurePublicationSlotTx(ctx, qtx, ev.Signer, ev.Kind, pubMeta.Publication); err != nil {
+	var entity *protocol.EntityMeta
+	if kv != nil && kv.Entity != nil {
+		entity = kv.Entity
+		if entity.DelegationID != "" {
+			master, ok, rerr := s.resolveDelegationTx(ctx, qtx, ev.Signer, ev.Kind, entity.Status, entity.DelegationID)
+			if rerr != nil {
+				return nil, rerr
+			}
+			if ok {
+				logicalAuthor = master
+				delIDNull = sql.NullString{String: entity.DelegationID, Valid: true}
+			}
+		}
+		if entity.ExpiresAt != nil {
+			expNull = sql.NullInt64{Int64: *entity.ExpiresAt, Valid: true}
+		}
+		pubNull = sql.NullString{String: entity.Slot, Valid: true}
+		revNull = sql.NullInt64{Int64: entity.Revision, Valid: true}
+		statusNull = sql.NullString{String: entity.Status, Valid: true}
+
+		if err := s.ensurePublicationSlotTx(ctx, qtx, logicalAuthor, ev.Kind, entity.Slot); err != nil {
 			return nil, err
 		}
 	}
@@ -132,11 +168,14 @@ func (s *Store) AdmitEvent(ev *protocol.Event, pubMeta *protocol.PublicationMeta
 	seq, err := qtx.InsertEvent(ctx, dbgen.InsertEventParams{
 		ID:             ev.ID,
 		Signer:         ev.Signer,
+		LogicalAuthor:  logicalAuthor,
+		DelegationID:   delIDNull,
 		Kind:           ev.Kind,
 		CreatedAt:      ev.CreatedAt,
 		AdmittedAt:     now,
 		RetainUntil:    retainNull,
 		MaxRetainUntil: maxRetainNull,
+		ExpiresAt:      expNull,
 		Publication:    pubNull,
 		Revision:       revNull,
 		Status:         statusNull,
@@ -147,8 +186,20 @@ func (s *Store) AdmitEvent(ev *protocol.Event, pubMeta *protocol.PublicationMeta
 		return nil, fmt.Errorf("insert event: %w", err)
 	}
 
-	if pubMeta != nil {
-		if err := s.upsertPublicationStateTx(ctx, qtx, ev, pubMeta, now); err != nil {
+	if entity != nil {
+		if err := s.upsertPublicationStateTx(ctx, qtx, ev, logicalAuthor, delIDNull, entity, now); err != nil {
+			return nil, err
+		}
+	}
+
+	if kv != nil && kv.Delegation != nil {
+		if err := s.recordDelegationTx(ctx, qtx, ev, kv.Delegation); err != nil {
+			return nil, err
+		}
+	}
+
+	if kv != nil && kv.Revocation != nil {
+		if err := s.applyRevocationTx(ctx, qtx, ev, kv.Revocation, now); err != nil {
 			return nil, err
 		}
 	}
@@ -163,6 +214,176 @@ func (s *Store) AdmitEvent(ev *protocol.Event, pubMeta *protocol.PublicationMeta
 		RetainUntil:   retainUntil,
 		AdmissionSeq:  seq,
 	}, nil
+}
+
+func (s *Store) resolveDelegationTx(ctx context.Context, qtx *dbgen.Queries, deviceSigner string, kind int64, status, delegationID string) (string, bool, error) {
+	del, err := qtx.GetDelegation(ctx, delegationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if del.Delegate != deviceSigner {
+		return "", false, nil
+	}
+	if status == "withdrawn" && del.CanWithdraw == 0 {
+		return "", false, nil
+	}
+	var allowed []int64
+	if err := json.Unmarshal([]byte(del.AllowedKindsJson), &allowed); err != nil {
+		return "", false, nil
+	}
+	if !slices.Contains(allowed, kind) {
+		return "", false, nil
+	}
+	revCount, err := qtx.CountRevocationMatch(ctx, dbgen.CountRevocationMatchParams{
+		Master:            del.Master,
+		RevokedDelegation: sql.NullString{String: delegationID, Valid: true},
+		RevokedDelegate:   sql.NullString{String: deviceSigner, Valid: true},
+	})
+	if err != nil {
+		return "", false, err
+	}
+	if revCount > 0 {
+		return "", false, nil
+	}
+	return del.Master, true, nil
+}
+
+func (s *Store) recordDelegationTx(ctx context.Context, qtx *dbgen.Queries, ev *protocol.Event, dm *protocol.DelegationMeta) error {
+	kindsJSON, err := json.Marshal(dm.AllowedKinds)
+	if err != nil {
+		return err
+	}
+	var canW int64
+	if dm.CanWithdraw {
+		canW = 1
+	}
+	var nb, na sql.NullInt64
+	if dm.NotBefore != nil {
+		nb = sql.NullInt64{Int64: *dm.NotBefore, Valid: true}
+	}
+	if dm.NotAfter != nil {
+		na = sql.NullInt64{Int64: *dm.NotAfter, Valid: true}
+	}
+	return qtx.InsertDelegation(ctx, dbgen.InsertDelegationParams{
+		DelegationID:     ev.ID,
+		Master:           ev.Signer,
+		Delegate:         dm.Delegate,
+		AllowedKindsJson: string(kindsJSON),
+		CanWithdraw:      canW,
+		NotBefore:        nb,
+		NotAfter:         na,
+		CreatedAt:        ev.CreatedAt,
+	})
+}
+
+func (s *Store) applyRevocationTx(ctx context.Context, qtx *dbgen.Queries, ev *protocol.Event, rm *protocol.RevocationMeta, now int64) error {
+	var revDelID, revDelKey sql.NullString
+	if rm.RevokedDelegation != "" {
+		revDelID = sql.NullString{String: rm.RevokedDelegation, Valid: true}
+	}
+	if rm.RevokedDelegate != "" {
+		revDelKey = sql.NullString{String: rm.RevokedDelegate, Valid: true}
+	}
+	if err := qtx.InsertRevocation(ctx, dbgen.InsertRevocationParams{
+		RevocationID:      ev.ID,
+		Master:            ev.Signer,
+		RevokedDelegation: revDelID,
+		RevokedDelegate:   revDelKey,
+		AdmittedAt:        now,
+	}); err != nil {
+		return err
+	}
+
+	// MIP-10 revocation-safe precedence: immediately recompute any publication_states
+	// currently won by the revoked delegation or device key so even a forged
+	// MAX_SAFE_INTEGER revision cannot block master or a fresh delegate.
+	affected, err := qtx.ListPubStatesByRevokedGrant(ctx, dbgen.ListPubStatesByRevokedGrantParams{
+		Signer:          ev.Signer,
+		Column2:         rm.RevokedDelegation,
+		WinDelegationID: revDelID,
+		Column4:         rm.RevokedDelegate,
+		WinSigner:       rm.RevokedDelegate,
+	})
+	if err != nil {
+		return err
+	}
+
+	nowNull := sql.NullInt64{Int64: now, Valid: true}
+	for _, slot := range affected {
+		candidates, err := qtx.ListServableRevisionsForSlot(ctx, dbgen.ListServableRevisionsForSlotParams{
+			LogicalAuthor:  slot.Signer,
+			Kind:           slot.Kind,
+			Publication:    sql.NullString{String: slot.Publication, Valid: true},
+			MaxRetainUntil: nowNull,
+		})
+		if err != nil {
+			return err
+		}
+
+		// Filter out every revision signed by a revoked delegation/delegate under master.
+		var winner *dbgen.ListServableRevisionsForSlotRow
+		var nonRevokedLower int64
+		for i := range candidates {
+			c := candidates[i]
+			if c.Signer != slot.Signer {
+				delID := ""
+				if c.DelegationID.Valid {
+					delID = c.DelegationID.String
+				}
+				revCount, rerr := qtx.CountRevocationMatch(ctx, dbgen.CountRevocationMatchParams{
+					Master:            slot.Signer,
+					RevokedDelegation: sql.NullString{String: delID, Valid: delID != ""},
+					RevokedDelegate:   sql.NullString{String: c.Signer, Valid: true},
+				})
+				if rerr != nil {
+					return rerr
+				}
+				if revCount > 0 {
+					continue
+				}
+			}
+			if winner == nil {
+				cp := c
+				winner = &cp
+			} else {
+				nonRevokedLower++
+			}
+		}
+
+		if winner == nil {
+			// No non-revoked revisions exist for this slot -> clear the compromised state
+			// so master or a new delegate can cleanly publish or restore.
+			if err := qtx.DeletePublicationState(ctx, dbgen.DeletePublicationStateParams{
+				Signer:      slot.Signer,
+				Kind:        slot.Kind,
+				Publication: slot.Publication,
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+
+		if err := qtx.UpdatePublicationStateWinner(ctx, dbgen.UpdatePublicationStateWinnerParams{
+			WinRevision:        winner.Revision.Int64,
+			WinID:              winner.ID,
+			WinStatus:          winner.Status.String,
+			WinCreatedAt:       winner.CreatedAt,
+			WinSigner:          winner.Signer,
+			WinDelegationID:    winner.DelegationID,
+			LowerRetainedCount: nonRevokedLower,
+			UpdatedAt:          now,
+			Signer:             slot.Signer,
+			Kind:               slot.Kind,
+			Publication:        slot.Publication,
+		}); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // SweepExpired runs expiration of past-max_retention_seconds events, updates
@@ -187,7 +408,7 @@ func (s *Store) SweepExpired() error {
 func (s *Store) sweepTx(ctx context.Context, qtx *dbgen.Queries, now int64) error {
 	nowNull := sql.NullInt64{Int64: now, Valid: true}
 
-	// 1. Identify publications affected by expiring events.
+	// 1. Identify entities affected by expiring events.
 	affected, err := qtx.ListAffectedExpiringPublications(ctx, nowNull)
 	if err != nil {
 		return err
@@ -198,13 +419,13 @@ func (s *Store) sweepTx(ctx context.Context, qtx *dbgen.Queries, now int64) erro
 		return err
 	}
 
-	// 3. Recompute 3-state fields for each affected publication.
+	// 3. Recompute 3-state fields for each affected entity.
 	for _, pk := range affected {
 		if !pk.Publication.Valid {
 			continue
 		}
 		state, err := qtx.GetPublicationState(ctx, dbgen.GetPublicationStateParams{
-			Signer:      pk.Signer,
+			Signer:      pk.LogicalAuthor,
 			Kind:        pk.Kind,
 			Publication: pk.Publication.String,
 		})
@@ -220,10 +441,10 @@ func (s *Store) sweepTx(ctx context.Context, qtx *dbgen.Queries, now int64) erro
 			return err
 		}
 		lowerCount, err := qtx.CountLowerRevisions(ctx, dbgen.CountLowerRevisionsParams{
-			Signer:      pk.Signer,
-			Kind:        pk.Kind,
-			Publication: pk.Publication,
-			ID:          state.WinID,
+			LogicalAuthor: pk.LogicalAuthor,
+			Kind:          pk.Kind,
+			Publication:   pk.Publication,
+			ID:            state.WinID,
 		})
 		if err != nil {
 			return err
@@ -243,7 +464,7 @@ func (s *Store) sweepTx(ctx context.Context, qtx *dbgen.Queries, now int64) erro
 			LowerRetainedCount: lowerCount,
 			TombstoneExpiresAt: tombExp,
 			UpdatedAt:          now,
-			Signer:             pk.Signer,
+			Signer:             pk.LogicalAuthor,
 			Kind:               pk.Kind,
 			Publication:        pk.Publication.String,
 		}); err != nil {
@@ -255,11 +476,11 @@ func (s *Store) sweepTx(ctx context.Context, qtx *dbgen.Queries, now int64) erro
 	return qtx.DeleteExpiredOrphanTombstones(ctx, nowNull)
 }
 
-func (s *Store) ensurePublicationSlotTx(ctx context.Context, qtx *dbgen.Queries, signer string, kind int64, publication string) error {
+func (s *Store) ensurePublicationSlotTx(ctx context.Context, qtx *dbgen.Queries, logicalAuthor string, kind int64, slot string) error {
 	exists, err := qtx.CountPublicationStateExists(ctx, dbgen.CountPublicationStateExistsParams{
-		Signer:      signer,
+		Signer:      logicalAuthor,
 		Kind:        kind,
-		Publication: publication,
+		Publication: slot,
 	})
 	if err != nil {
 		return err
@@ -293,55 +514,59 @@ func (s *Store) ensurePublicationSlotTx(ctx context.Context, qtx *dbgen.Queries,
 	})
 }
 
-func (s *Store) upsertPublicationStateTx(ctx context.Context, qtx *dbgen.Queries, ev *protocol.Event, pm *protocol.PublicationMeta, now int64) error {
+func (s *Store) upsertPublicationStateTx(ctx context.Context, qtx *dbgen.Queries, ev *protocol.Event, logicalAuthor string, delIDNull sql.NullString, em *protocol.EntityMeta, now int64) error {
 	state, err := qtx.GetPublicationState(ctx, dbgen.GetPublicationStateParams{
-		Signer:      ev.Signer,
+		Signer:      logicalAuthor,
 		Kind:        ev.Kind,
-		Publication: pm.Publication,
+		Publication: em.Slot,
 	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return qtx.InsertPublicationState(ctx, dbgen.InsertPublicationStateParams{
-			Signer:       ev.Signer,
-			Kind:         ev.Kind,
-			Publication:  pm.Publication,
-			WinRevision:  pm.Revision,
-			WinID:        ev.ID,
-			WinStatus:    pm.Status,
-			WinCreatedAt: ev.CreatedAt,
-			UpdatedAt:    now,
+			Signer:          logicalAuthor,
+			Kind:            ev.Kind,
+			Publication:     em.Slot,
+			WinRevision:     em.Revision,
+			WinID:           ev.ID,
+			WinStatus:       em.Status,
+			WinCreatedAt:    ev.CreatedAt,
+			WinSigner:       ev.Signer,
+			WinDelegationID: delIDNull,
+			UpdatedAt:       now,
 		})
 	}
 	if err != nil {
 		return err
 	}
 
-	cmp := protocol.ComparePublicationPreference(pm.Revision, ev.ID, state.WinRevision, state.WinID)
+	cmp := protocol.ComparePublicationPreference(em.Revision, ev.ID, state.WinRevision, state.WinID)
 	if cmp > 0 {
 		return qtx.UpdatePublicationStateWinner(ctx, dbgen.UpdatePublicationStateWinnerParams{
-			WinRevision:        pm.Revision,
+			WinRevision:        em.Revision,
 			WinID:              ev.ID,
-			WinStatus:          pm.Status,
+			WinStatus:          em.Status,
 			WinCreatedAt:       ev.CreatedAt,
+			WinSigner:          ev.Signer,
+			WinDelegationID:    delIDNull,
 			LowerRetainedCount: state.LowerRetainedCount + state.WinServable,
 			UpdatedAt:          now,
-			Signer:             ev.Signer,
+			Signer:             logicalAuthor,
 			Kind:               ev.Kind,
-			Publication:        pm.Publication,
+			Publication:        em.Slot,
 		})
 	}
 	if cmp < 0 {
 		return qtx.IncrementPublicationLowerCount(ctx, dbgen.IncrementPublicationLowerCountParams{
 			UpdatedAt:   now,
-			Signer:      ev.Signer,
+			Signer:      logicalAuthor,
 			Kind:        ev.Kind,
-			Publication: pm.Publication,
+			Publication: em.Slot,
 		})
 	}
 	return qtx.MarkPublicationWinnerServable(ctx, dbgen.MarkPublicationWinnerServableParams{
 		UpdatedAt:   now,
-		Signer:      ev.Signer,
+		Signer:      logicalAuthor,
 		Kind:        ev.Kind,
-		Publication: pm.Publication,
+		Publication: em.Slot,
 	})
 }
 

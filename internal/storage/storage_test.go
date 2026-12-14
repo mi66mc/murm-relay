@@ -3,9 +3,11 @@ package storage
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -331,5 +333,289 @@ func TestPeerSyncCursorsAndExportBundle(t *testing.T) {
 	})
 	if err != nil || res.Valid != 1 || len(res.Errors) != 0 || len(parsed) != 1 || parsed[0].ID != ev2.ID {
 		t.Fatalf("exported bundle verification failed: res=%+v parsed=%d err=%v", res, len(parsed), err)
+	}
+}
+
+func TestMultiKindCurrentViewAndRelayAnnouncements(t *testing.T) {
+	now := time.Unix(1720000000, 0)
+	st, err := Open(Options{
+		Path:                        ":memory:",
+		MaxStorageBytes:             10 * 1024 * 1024,
+		MaxPublicationStates:        100,
+		PublicationTombstoneSeconds: 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	st.SetClock(func() time.Time { return now })
+
+	_, priv, _ := ed25519.GenerateKey(nil)
+	codec := cursor.NewCodec(st.CursorSecret(), "relay-test")
+	pol := protocol.KindPolicy{EventBytes: 65536}
+
+	admitKind := func(u protocol.UnsignedEvent) *protocol.Event {
+		t.Helper()
+		ev, err := protocol.SignEvent(priv, u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kv, err := protocol.ValidateEventKind(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.AdmitEventValidated(ev, kv, pol); err != nil {
+			t.Fatal(err)
+		}
+		return ev
+	}
+
+	// Kind 0: profile rev 1 -> rev 2 update.
+	admitKind(protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000000, Kind: protocol.KindProfile,
+		Header:  map[string]any{"revision": int64(1), "status": "published"},
+		Content: map[string]any{"name": "old-name"},
+	})
+	p2 := admitKind(protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000001, Kind: protocol.KindProfile,
+		Header:  map[string]any{"revision": int64(2), "status": "published"},
+		Content: map[string]any{"name": "new-name"},
+	})
+
+	qProf, err := st.QueryEvents(&protocol.QueryRequest{
+		Filters: []protocol.Filter{{Kinds: []int64{protocol.KindProfile}}},
+		Limit:   10,
+		View:    "current",
+	}, QueryOptions{MaxResponseBytes: 1024 * 1024, MaxJSONDepth: 32, CursorTTLSeconds: 600, FilterHash: "k0"}, codec)
+	if err != nil || len(qProf.Events) != 1 || !strings.Contains(string(qProf.Events[0]), p2.ID) {
+		t.Fatalf("expected profile rev 2 as current, got %+v err=%v", qProf, err)
+	}
+
+	// Kind 2: comment rev 1 -> rev 2 withdrawn, must not resurrect under status=published.
+	target := strings.Repeat("b", 64)
+	admitKind(protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000002, Kind: protocol.KindComment,
+		Header:  map[string]any{"comment": "c-1", "revision": int64(1), "status": "published", "reply_to": target},
+		Content: "first draft",
+	})
+	admitKind(protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000003, Kind: protocol.KindComment,
+		Header:  map[string]any{"comment": "c-1", "revision": int64(2), "status": "withdrawn", "reply_to": target},
+		Content: nil,
+	})
+	qCom, err := st.QueryEvents(&protocol.QueryRequest{
+		Filters: []protocol.Filter{{
+			Kinds:  []int64{protocol.KindComment},
+			Header: []protocol.HeaderCondition{{Path: "/reply_to", Op: "eq", Value: target}, {Path: "/status", Op: "eq", Value: "published"}},
+		}},
+		Limit: 10,
+		View:  "current",
+	}, QueryOptions{MaxResponseBytes: 1024 * 1024, MaxJSONDepth: 32, CursorTTLSeconds: 600, FilterHash: "k2"}, codec)
+	if err != nil || len(qCom.Events) != 0 {
+		t.Fatalf("expected withdrawn comment suppressed, got %d err=%v", len(qCom.Events), err)
+	}
+
+	// Kind 4: active relay announcement returned by ListActiveRelayAnnouncements until expiry.
+	ev4 := admitKind(protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000004, Kind: protocol.KindRelayAnnouncement,
+		Header: map[string]any{
+			"revision":   int64(1),
+			"status":     "published",
+			"expires_at": int64(1720000100),
+			"transports": []any{map[string]any{"type": "https", "url": "https://relay.example"}},
+		},
+		Content: map[string]any{"name": "Relay Alpha"},
+	})
+	relays, err := st.ListActiveRelayAnnouncements(10)
+	if err != nil || len(relays) != 1 || !strings.Contains(string(relays[0]), ev4.ID) {
+		t.Fatalf("expected 1 active relay announcement, got %d err=%v", len(relays), err)
+	}
+	// Advance past expires_at -> must disappear from GET /relays.
+	now = time.Unix(1720000105, 0)
+	relaysAfter, err := st.ListActiveRelayAnnouncements(10)
+	if err != nil || len(relaysAfter) != 0 {
+		t.Fatalf("expected expired announcement hidden, got %d err=%v", len(relaysAfter), err)
+	}
+}
+
+func TestMIP10DelegationAndRevocationRecoveryFromMaxSafeInt(t *testing.T) {
+	now := time.Unix(1720000000, 0)
+	st, err := Open(Options{
+		Path:                        ":memory:",
+		MaxStorageBytes:             10 * 1024 * 1024,
+		MaxPublicationStates:        100,
+		PublicationTombstoneSeconds: 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	st.SetClock(func() time.Time { return now })
+
+	_, masterPriv, _ := ed25519.GenerateKey(nil)
+	dev1Pub, dev1Priv, _ := ed25519.GenerateKey(nil)
+	dev2Pub, dev2Priv, _ := ed25519.GenerateKey(nil)
+	dev3Pub, dev3Priv, _ := ed25519.GenerateKey(nil)
+	dev1Hex := hex.EncodeToString(dev1Pub)
+	dev2Hex := hex.EncodeToString(dev2Pub)
+	dev3Hex := hex.EncodeToString(dev3Pub)
+
+	codec := cursor.NewCodec(st.CursorSecret(), "relay-test")
+	pol := protocol.KindPolicy{EventBytes: 65536}
+
+	admit := func(priv ed25519.PrivateKey, u protocol.UnsignedEvent) *protocol.Event {
+		t.Helper()
+		ev, err := protocol.SignEvent(priv, u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kv, err := protocol.ValidateEventKind(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.AdmitEventValidated(ev, kv, pol); err != nil {
+			t.Fatal(err)
+		}
+		return ev
+	}
+
+	// 1. Master publishes rev 1 of "report-1".
+	r1 := admit(masterPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000000, Kind: protocol.KindPublication,
+		Header:  map[string]any{"publication": "report-1", "revision": int64(1), "status": "published"},
+		Content: "original master text",
+	})
+
+	// 2. Master delegates kind 1 to device1 with can_withdraw: false.
+	del1 := admit(masterPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000001, Kind: protocol.KindDelegation,
+		Header: map[string]any{
+			"delegate":      dev1Hex,
+			"allowed_kinds": []any{int64(1)},
+			"can_withdraw":  false,
+		},
+		Content: nil,
+	})
+
+	// 3. device1 attempts withdrawal -> MUST NOT replace master's report-1!
+	admit(dev1Priv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000002, Kind: protocol.KindPublication,
+		Header:  map[string]any{"delegation": del1.ID, "publication": "report-1", "revision": int64(99), "status": "withdrawn"},
+		Content: nil,
+	})
+
+	// 4. device1 publishes legitimate rev 2 -> wins under master's slot.
+	r2 := admit(dev1Priv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000003, Kind: protocol.KindPublication,
+		Header:  map[string]any{"delegation": del1.ID, "publication": "report-1", "revision": int64(2), "status": "published"},
+		Content: "device1 update",
+	})
+
+	// 5. device1 is confiscated and forges MAX_SAFE_INTEGER revision!
+	forgedMax := admit(dev1Priv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000004, Kind: protocol.KindPublication,
+		Header:  map[string]any{"delegation": del1.ID, "publication": "report-1", "revision": protocol.MaxSafeInt, "status": "published"},
+		Content: "forged takeover",
+	})
+	_ = r2
+
+	// Confirm forgedMax was winning before revocation.
+	qBefore, _ := st.QueryEvents(&protocol.QueryRequest{
+		Filters: []protocol.Filter{{Kinds: []int64{1}, Header: []protocol.HeaderCondition{{Path: "/publication", Op: "eq", Value: "report-1"}}}},
+		Limit:   10,
+		View:    "current",
+	}, QueryOptions{MaxResponseBytes: 1024 * 1024, MaxJSONDepth: 32, CursorTTLSeconds: 600, FilterHash: "r1"}, codec)
+	foundForged := false
+	for _, raw := range qBefore.Events {
+		if strings.Contains(string(raw), forgedMax.ID) {
+			foundForged = true
+		}
+	}
+	if !foundForged {
+		t.Fatalf("expected forgedMax active before revocation")
+	}
+
+	// 6. Master publishes kind 7 revocation for device1 -> forgedMax AND r2 MUST be stripped immediately,
+	// restoring master's r1 as current winner!
+	admit(masterPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000005, Kind: protocol.KindRevocation,
+		Header:  map[string]any{"revoked_delegation": del1.ID, "revoked_delegate": dev1Hex},
+		Content: nil,
+	})
+
+	qAfterRev, _ := st.QueryEvents(&protocol.QueryRequest{
+		Filters: []protocol.Filter{{Kinds: []int64{1}, Header: []protocol.HeaderCondition{{Path: "/publication", Op: "eq", Value: "report-1"}}}},
+		Limit:   10,
+		View:    "current",
+	}, QueryOptions{MaxResponseBytes: 1024 * 1024, MaxJSONDepth: 32, CursorTTLSeconds: 600, FilterHash: "r1"}, codec)
+	foundMasterR1 := false
+	for _, raw := range qAfterRev.Events {
+		if strings.Contains(string(raw), forgedMax.ID) {
+			t.Fatal("revoked device MAX_SAFE_INTEGER revision remained in view: current")
+		}
+		if strings.Contains(string(raw), r1.ID) {
+			foundMasterR1 = true
+		}
+	}
+	if !foundMasterR1 {
+		t.Fatalf("expected master's r1 restored after revoking device1")
+	}
+
+	// 7. Master delegates to device2, who publishes rev 3 (far below MAX_SAFE_INTEGER) -> cleanly wins!
+	del2 := admit(masterPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000006, Kind: protocol.KindDelegation,
+		Header:  map[string]any{"delegate": dev2Hex, "allowed_kinds": []any{int64(1)}},
+		Content: nil,
+	})
+	r3 := admit(dev2Priv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000007, Kind: protocol.KindPublication,
+		Header:  map[string]any{"delegation": del2.ID, "publication": "report-1", "revision": int64(3), "status": "published"},
+		Content: "recovered via device2",
+	})
+	qRec, _ := st.QueryEvents(&protocol.QueryRequest{
+		Filters: []protocol.Filter{{Kinds: []int64{1}, Header: []protocol.HeaderCondition{{Path: "/publication", Op: "eq", Value: "report-1"}}}},
+		Limit:   10,
+		View:    "current",
+	}, QueryOptions{MaxResponseBytes: 1024 * 1024, MaxJSONDepth: 32, CursorTTLSeconds: 600, FilterHash: "r1"}, codec)
+	foundR3 := false
+	for _, raw := range qRec.Events {
+		if strings.Contains(string(raw), r3.ID) {
+			foundR3 = true
+		}
+	}
+	if !foundR3 {
+		t.Fatalf("expected device2 rev 3 to win after revoking MAX_SAFE_INTEGER device1")
+	}
+
+	// 8. Out-of-order revocation: master revokes device3 BEFORE kind 6 arrives -> late kind 6 MUST NOT authorize device3!
+	admit(masterPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000008, Kind: protocol.KindRevocation,
+		Header:  map[string]any{"revoked_delegate": dev3Hex},
+		Content: nil,
+	})
+	del3 := admit(masterPriv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000009, Kind: protocol.KindDelegation,
+		Header:  map[string]any{"delegate": dev3Hex, "allowed_kinds": []any{int64(1)}},
+		Content: nil,
+	})
+	evDev3 := admit(dev3Priv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1720000010, Kind: protocol.KindPublication,
+		Header:  map[string]any{"delegation": del3.ID, "publication": "report-1", "revision": int64(500), "status": "published"},
+		Content: "should not hijack master",
+	})
+	// Master's slot must STILL point to r3, not evDev3!
+	qOO, _ := st.QueryEvents(&protocol.QueryRequest{
+		Filters: []protocol.Filter{{Kinds: []int64{1}, Header: []protocol.HeaderCondition{{Path: "/publication", Op: "eq", Value: "report-1"}}}},
+		Limit:   10,
+		View:    "current",
+	}, QueryOptions{MaxResponseBytes: 1024 * 1024, MaxJSONDepth: 32, CursorTTLSeconds: 600, FilterHash: "r1"}, codec)
+	stillR3 := false
+	for _, raw := range qOO.Events {
+		if strings.Contains(string(raw), r3.ID) {
+			stillR3 = true
+		}
+	}
+	if !stillR3 {
+		t.Fatalf("out-of-order revoked device3 (%s) hijacked master's report-1", evDev3.ID)
 	}
 }
