@@ -17,6 +17,7 @@ type InfoResponse struct {
 	Protocol           string                   `json:"protocol"`
 	Versions           []int64                  `json:"versions"`
 	Profiles           []string                 `json:"profiles"`
+	RelayPubkey        string                   `json:"relay_pubkey,omitempty"`
 	AcceptedKinds      []int64                  `json:"accepted_kinds"`
 	ValidatedKinds     []int64                  `json:"validated_kinds"`
 	AcceptUnknownKinds bool                     `json:"accept_unknown_kinds"`
@@ -34,7 +35,13 @@ type Features struct {
 	Sync               bool    `json:"sync"`
 	CurrentKinds       []int64 `json:"current_kinds"`
 	RelayAnnouncements bool    `json:"relay_announcements"`
+	Delegation         bool    `json:"delegation,omitempty"`
 	Lookup             bool    `json:"lookup"`
+}
+
+// RelaysResponse matches MIP-06 GET /relays.
+type RelaysResponse struct {
+	Relays []json.RawMessage `json:"relays"`
 }
 
 type Limits struct {
