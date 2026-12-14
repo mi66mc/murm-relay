@@ -1115,6 +1115,21 @@ func (q *Queries) UpdatePublicationStateWinner(ctx context.Context, arg UpdatePu
 	return err
 }
 
+const upsertMeta = `-- name: UpsertMeta :exec
+INSERT INTO meta (key, value) VALUES (?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value
+`
+
+type UpsertMetaParams struct {
+	Key   string
+	Value string
+}
+
+func (q *Queries) UpsertMeta(ctx context.Context, arg UpsertMetaParams) error {
+	_, err := q.db.ExecContext(ctx, upsertMeta, arg.Key, arg.Value)
+	return err
+}
+
 const upsertPeerSyncCursor = `-- name: UpsertPeerSyncCursor :exec
 INSERT INTO peer_sync_cursors (peer_url, cursor, updated_at)
 VALUES (?, ?, ?)

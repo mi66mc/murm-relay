@@ -4,6 +4,10 @@ SELECT value FROM meta WHERE key = ?;
 -- name: InsertMeta :exec
 INSERT INTO meta (key, value) VALUES (?, ?);
 
+-- name: UpsertMeta :exec
+INSERT INTO meta (key, value) VALUES (?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+
 -- name: LookupServableEvent :one
 SELECT admission_seq, retain_until
 FROM events

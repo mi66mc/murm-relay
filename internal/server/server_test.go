@@ -577,3 +577,106 @@ func TestAdaptivePoWTriggersOnBurstAndAcceptsMurmPow(t *testing.T) {
 		t.Fatalf("honest Murm-Pow retries self-amplified difficulty from 8 to %d", bits)
 	}
 }
+
+func TestSelfAnnouncementPublishesAndExposesRelayPubkey(t *testing.T) {
+	now := time.Unix(1_720_000_000, 0)
+	srv, st := newTestRelay(t, func(c *config.Config) {
+		c.SelfAnnouncement = config.SelfAnnouncementConfig{
+			Enabled:     true,
+			Name:        "Self Relay",
+			Description: "Auto-announced test relay",
+			TTLSeconds:  3600,
+			Transports:  []config.RelayTransportConfig{{Type: "https", URL: "https://self.example"}},
+		}
+	})
+	srv.SetClock(func() time.Time { return now })
+	st.SetClock(func() time.Time { return now })
+
+	ev1, err := srv.PublishSelfAnnouncement()
+	if err != nil || ev1 == nil {
+		t.Fatalf("PublishSelfAnnouncement rev 1 failed: %v", err)
+	}
+
+	// GET /info must expose the exact Ed25519 pubkey that signed kind 4.
+	recInfo := httptest.NewRecorder()
+	srv.ServeHTTP(recInfo, httptest.NewRequest(http.MethodGet, "/info", nil))
+	var info protocol.InfoResponse
+	_ = json.Unmarshal(recInfo.Body.Bytes(), &info)
+	if info.RelayPubkey != ev1.Signer {
+		t.Fatalf("GET /info relay_pubkey mismatch: got %q want %q", info.RelayPubkey, ev1.Signer)
+	}
+
+	// GET /relays must return the self-announcement.
+	recRel := httptest.NewRecorder()
+	srv.ServeHTTP(recRel, httptest.NewRequest(http.MethodGet, "/relays", nil))
+	var relResp protocol.RelaysResponse
+	_ = json.Unmarshal(recRel.Body.Bytes(), &relResp)
+	if len(relResp.Relays) != 1 || !strings.Contains(string(relResp.Relays[0]), ev1.ID) {
+		t.Fatalf("GET /relays missing self-announcement: %s", recRel.Body.String())
+	}
+
+	// Second call increments revision monotonically to 2 and replaces winner.
+	ev2, err := srv.PublishSelfAnnouncement()
+	if err != nil || ev2 == nil || ev2.Header["revision"].(int64) != 2 || ev2.Signer != ev1.Signer {
+		t.Fatalf("PublishSelfAnnouncement rev 2 failed: ev=%+v err=%v", ev2, err)
+	}
+}
+
+func TestOneHopAssistedLookupVerifiesAndBlocksRecursion(t *testing.T) {
+	now := time.Unix(1_720_000_000, 0)
+	_, priv, _ := ed25519.GenerateKey(nil)
+	ev, _ := protocol.SignEvent(priv, protocol.UnsignedEvent{
+		Version: 1, CreatedAt: 1_720_000_000, Kind: protocol.KindPublication,
+		Header:  map[string]any{"publication": "remote-doc", "revision": int64(1), "status": "published"},
+		Content: "stored on peer B only",
+	})
+
+	// Peer B serves ev and asserts the incoming lookup param is strictly "false" (no recursion!).
+	var seenLookupParam string
+	peerB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenLookupParam = r.URL.Query().Get("lookup")
+		if r.URL.Path == "/events/"+ev.ID {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(ev.Canonical)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer peerB.Close()
+
+	// Malicious peer returning a tampered signature MUST be ignored.
+	badPeer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"bad":"forged"}`))
+	}))
+	defer badPeer.Close()
+
+	// Relay A does not store ev locally, has badPeer then peerB configured.
+	srvA, stA := newTestRelay(t, func(c *config.Config) {
+		c.LookupEnabled = true
+		c.LookupMaxPeers = 2
+		c.Peers = []string{badPeer.URL, peerB.URL}
+	})
+	srvA.SetClock(func() time.Time { return now })
+	stA.SetClock(func() time.Time { return now })
+
+	// 1. Local-only GET without lookup=true -> 404.
+	recLocal := httptest.NewRecorder()
+	srvA.ServeHTTP(recLocal, httptest.NewRequest(http.MethodGet, "/events/"+ev.ID, nil))
+	if recLocal.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 without lookup=true, got %d", recLocal.Code)
+	}
+
+	// 2. GET with ?lookup=true skips forged badPeer, fetches verified copy from peerB with ?lookup=false!
+	recLookup := httptest.NewRecorder()
+	srvA.ServeHTTP(recLookup, httptest.NewRequest(http.MethodGet, "/events/"+ev.ID+"?lookup=true", nil))
+	if recLookup.Code != http.StatusOK || !strings.Contains(recLookup.Body.String(), ev.ID) {
+		t.Fatalf("assisted lookup failed: code=%d body=%s", recLookup.Code, recLookup.Body.String())
+	}
+	if seenLookupParam != "false" {
+		t.Fatalf("assisted lookup MUST force ?lookup=false on peer requests, got %q", seenLookupParam)
+	}
+	if recLookup.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("assisted lookup response must be Cache-Control: no-store, got %q", recLookup.Header().Get("Cache-Control"))
+	}
+}

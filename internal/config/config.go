@@ -35,6 +35,22 @@ type AdaptivePowConfig struct {
 	CooldownWindows   int   `json:"cooldown_windows"`
 }
 
+// RelayTransportConfig declares one public reachable endpoint for self-announcements.
+type RelayTransportConfig struct {
+	Type string `json:"type"` // "https" | "onion" (stealth-https forbidden in public announcements)
+	URL  string `json:"url"`
+}
+
+// SelfAnnouncementConfig controls automatic signing and periodic renewal of this
+// relay's own MIP-06 kind 4 announcement (and automatic relay_pubkey exposure in GET /info).
+type SelfAnnouncementConfig struct {
+	Enabled     bool                   `json:"enabled"`
+	Name        string                 `json:"name,omitempty"`
+	Description string                 `json:"description,omitempty"`
+	TTLSeconds  int64                  `json:"ttl_seconds"`
+	Transports  []RelayTransportConfig `json:"transports,omitempty"`
+}
+
 // Config holds the full relay runtime configuration.
 type Config struct {
 	ListenAddr                string                     `json:"listen_addr"`
@@ -49,7 +65,11 @@ type Config struct {
 	AcceptedKinds             []int64                    `json:"accepted_kinds"`
 	AcceptUnknown             bool                       `json:"accept_unknown_kinds"`
 	RelayAnnouncementsEnabled bool                       `json:"relay_announcements_enabled"`
+	SelfAnnouncement          SelfAnnouncementConfig     `json:"self_announcement"`
 	DelegationEnabled         bool                       `json:"delegation_enabled"`
+	LookupEnabled             bool                       `json:"lookup_enabled"`
+	LookupMaxPeers            int                        `json:"lookup_max_peers"`
+	LookupTimeoutMs           int                        `json:"lookup_timeout_ms"`
 	Limits                    protocol.Limits            `json:"limits"`
 	KindPolicies              protocol.KindPolicies      `json:"kind_policies"`
 	RateLimits                []protocol.RateLimitRule   `json:"rate_limits"`
@@ -82,7 +102,14 @@ func DefaultConfig() Config {
 		AcceptedKinds:             []int64{0, 1, 2, 4, 5, 6, 7},
 		AcceptUnknown:             false,
 		RelayAnnouncementsEnabled: true,
-		DelegationEnabled:         true,
+		SelfAnnouncement: SelfAnnouncementConfig{
+			Enabled:    false,
+			TTLSeconds: 86400,
+		},
+		DelegationEnabled: true,
+		LookupEnabled:     false,
+		LookupMaxPeers:    3,
+		LookupTimeoutMs:   5000,
 		Limits: protocol.Limits{
 			EventBytes:                  1048576,
 			RequestBytes:                1048576,
@@ -248,9 +275,33 @@ func (c *Config) Validate() error {
 	if c.SyncRecovery.MaxPagesPerCycle <= 0 {
 		c.SyncRecovery.MaxPagesPerCycle = 16
 	}
+	if c.LookupMaxPeers <= 0 {
+		c.LookupMaxPeers = 3
+	}
+	if c.LookupTimeoutMs <= 0 {
+		c.LookupTimeoutMs = 5000
+	}
+
+	if c.SelfAnnouncement.Enabled {
+		if c.SelfAnnouncement.TTLSeconds <= 0 {
+			c.SelfAnnouncement.TTLSeconds = 86400
+		}
+		if len(c.SelfAnnouncement.Transports) == 0 || len(c.SelfAnnouncement.Transports) > 10 {
+			return errors.New("self_announcement.transports must have 1-10 entries when enabled")
+		}
+		for _, tr := range c.SelfAnnouncement.Transports {
+			if err := protocol.ValidateRelayTransportURL(tr.Type, tr.URL); err != nil {
+				return fmt.Errorf("self_announcement transport: %w", err)
+			}
+			// MIP-06 operator-anonymity rule: an onion_only core relay MUST NEVER announce clearnet URLs.
+			if c.NetworkMode == NetworkModeOnionOnly && tr.Type != "onion" {
+				return fmt.Errorf("onion_only self_announcement forbids non-onion transport %q", tr.Type)
+			}
+		}
+	}
 
 	// MIP-06 / MIP-09: onion_only mode MUST route 100% of outbound peer traffic through Tor.
-	if c.NetworkMode == NetworkModeOnionOnly && (c.Propagation.Enabled || c.SyncRecovery.Enabled) && len(c.Peers) > 0 {
+	if c.NetworkMode == NetworkModeOnionOnly && (c.Propagation.Enabled || c.SyncRecovery.Enabled || c.LookupEnabled) && len(c.Peers) > 0 {
 		if strings.TrimSpace(c.TorSOCKS5Addr) == "" {
 			return errors.New("onion_only mode with peers requires tor_socks5_addr (no direct clearnet outbound allowed)")
 		}
@@ -417,7 +468,7 @@ func (c *Config) BuildInfoResponse() protocol.InfoResponse {
 			CurrentKinds:       current,
 			RelayAnnouncements: c.RelayAnnouncementsEnabled,
 			Delegation:         c.DelegationEnabled,
-			Lookup:             false,
+			Lookup:             c.LookupEnabled,
 		},
 		Limits:        c.Limits,
 		KindPolicies:  c.KindPolicies,

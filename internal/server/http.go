@@ -2,6 +2,7 @@ package server
 
 import (
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,10 +12,12 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mi66mc/murm-relay/internal/config"
 	"github.com/mi66mc/murm-relay/internal/cursor"
+	"github.com/mi66mc/murm-relay/internal/netutil"
 	"github.com/mi66mc/murm-relay/internal/pow"
 	"github.com/mi66mc/murm-relay/internal/propagation"
 	"github.com/mi66mc/murm-relay/internal/protocol"
@@ -24,19 +27,32 @@ import (
 
 // RelayServer implements the MIP-03 POST-only HTTP interface.
 type RelayServer struct {
-	cfg         config.Config
-	info        protocol.InfoResponse
-	store       *storage.Store
-	cursors     *cursor.Codec
-	limiter     *ratelimit.Limiter
-	challenges  *pow.ChallengeIssuer
-	adaptivePow *pow.AdaptiveController
-	prop        *propagation.Worker
-	nowFn       func() time.Time
-	mux         *http.ServeMux
+	cfg          config.Config
+	infoMu       sync.RWMutex
+	info         protocol.InfoResponse
+	store        *storage.Store
+	cursors      *cursor.Codec
+	limiter      *ratelimit.Limiter
+	challenges   *pow.ChallengeIssuer
+	adaptivePow  *pow.AdaptiveController
+	prop         *propagation.Worker
+	lookupClient *http.Client
+	nowFn        func() time.Time
+	mux          *http.ServeMux
 }
 
 func New(cfg config.Config, store *storage.Store, prop *propagation.Worker) *RelayServer {
+	var lookupClient *http.Client
+	if cfg.LookupEnabled && len(cfg.Peers) > 0 {
+		timeout := time.Duration(cfg.LookupTimeoutMs) * time.Millisecond
+		if timeout <= 0 {
+			timeout = 5 * time.Second
+		}
+		if c, err := netutil.NewPeerHTTPClient(cfg.TorSOCKS5Addr, timeout, 8); err == nil {
+			lookupClient = c
+		}
+	}
+
 	s := &RelayServer{
 		cfg:        cfg,
 		info:       cfg.BuildInfoResponse(),
@@ -55,12 +71,94 @@ func New(cfg config.Config, store *storage.Store, prop *propagation.Worker) *Rel
 			ThresholdRequests: cfg.AdaptivePow.ThresholdRequests,
 			CooldownWindows:   cfg.AdaptivePow.CooldownWindows,
 		}),
-		prop:  prop,
-		nowFn: time.Now,
-		mux:   http.NewServeMux(),
+		prop:         prop,
+		lookupClient: lookupClient,
+		nowFn:        time.Now,
+		mux:          http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
+}
+
+func (s *RelayServer) SetLookupHTTPClient(c *http.Client) {
+	s.lookupClient = c
+}
+
+// PublishSelfAnnouncement signs and stores this relay's own MIP-06 kind 4
+// announcement using its persistent Ed25519 identity key, updates GET /info
+// relay_pubkey, and enqueues propagation to peers.
+func (s *RelayServer) PublishSelfAnnouncement() (*protocol.Event, error) {
+	if !s.cfg.SelfAnnouncement.Enabled {
+		return nil, nil
+	}
+	priv, pubHex, err := s.store.EnsureRelayIdentity()
+	if err != nil {
+		return nil, err
+	}
+	rev, err := s.store.NextSelfAnnouncementRevision()
+	if err != nil {
+		return nil, err
+	}
+
+	now := s.nowFn().Unix()
+	ttl := s.cfg.SelfAnnouncement.TTLSeconds
+	if ttl <= 0 {
+		ttl = 86400
+	}
+
+	transports := make([]any, 0, len(s.cfg.SelfAnnouncement.Transports))
+	for _, tr := range s.cfg.SelfAnnouncement.Transports {
+		transports = append(transports, map[string]any{
+			"type": tr.Type,
+			"url":  tr.URL,
+		})
+	}
+
+	var content any
+	if s.cfg.SelfAnnouncement.Name != "" || s.cfg.SelfAnnouncement.Description != "" {
+		c := map[string]any{}
+		if s.cfg.SelfAnnouncement.Name != "" {
+			c["name"] = s.cfg.SelfAnnouncement.Name
+		}
+		if s.cfg.SelfAnnouncement.Description != "" {
+			c["description"] = s.cfg.SelfAnnouncement.Description
+		}
+		content = c
+	}
+
+	ev, err := protocol.SignEvent(priv, protocol.UnsignedEvent{
+		Version:   1,
+		CreatedAt: now,
+		Kind:      protocol.KindRelayAnnouncement,
+		Header: map[string]any{
+			"revision":   rev,
+			"status":     "published",
+			"expires_at": now + ttl,
+			"transports": transports,
+		},
+		Content: content,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	kv, err := protocol.ValidateEventKind(ev)
+	if err != nil {
+		return nil, err
+	}
+	effPolicy := s.cfg.EffectiveKindPolicy(protocol.KindRelayAnnouncement)
+	if _, err := s.store.AdmitEventValidated(ev, kv, effPolicy); err != nil {
+		return nil, err
+	}
+
+	s.infoMu.Lock()
+	s.info.RelayPubkey = pubHex
+	s.infoMu.Unlock()
+
+	if s.prop != nil {
+		s.prop.Enqueue(ev)
+	}
+	return ev, nil
 }
 
 func (s *RelayServer) SetClock(fn func() time.Time) {
@@ -148,10 +246,13 @@ func (s *RelayServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 	if !s.checkRate(w, r, "info") {
 		return
 	}
+	s.infoMu.RLock()
+	infoCopy := s.info
+	s.infoMu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(s.info)
+	_ = json.NewEncoder(w).Encode(infoCopy)
 }
 
 func (s *RelayServer) handleRelays(w http.ResponseWriter, r *http.Request) {
@@ -375,12 +476,16 @@ func (s *RelayServer) handleEventByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	wantLookup := false
 	if lookup := r.URL.Query().Get("lookup"); lookup != "" {
 		switch lookup {
 		case "true":
-			writeProblem(w, http.StatusUnprocessableEntity, "unsupported_feature", "Unsupported feature",
-				"Assisted lookup is not enabled on this relay.", "")
-			return
+			if !s.cfg.LookupEnabled {
+				writeProblem(w, http.StatusUnprocessableEntity, "unsupported_feature", "Unsupported feature",
+					"Assisted lookup is not enabled on this relay.", "")
+				return
+			}
+			wantLookup = true
 		case "false":
 		default:
 			writeProblem(w, http.StatusBadRequest, "invalid_request", "Invalid lookup parameter",
@@ -391,6 +496,21 @@ func (s *RelayServer) handleEventByID(w http.ResponseWriter, r *http.Request) {
 
 	raw, retainUntil, err := s.store.GetEvent(id)
 	if errors.Is(err, storage.ErrNotFound) {
+		if wantLookup {
+			if foundRaw, ok := s.lookupFromPeers(r.Context(), id); ok {
+				etag := `"` + id + `"`
+				w.Header().Set("ETag", etag)
+				w.Header().Set("Cache-Control", "no-store")
+				if etagMatches(r.Header.Get("If-None-Match"), etag) {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(foundRaw)
+				return
+			}
+		}
 		writeProblem(w, http.StatusNotFound, "not_found", "Not found",
 			"Event is not locally available.", "")
 		return
@@ -441,6 +561,57 @@ func etagMatches(headerVal, etag string) bool {
 		}
 	}
 	return false
+}
+
+// lookupFromPeers performs strict one-hop MIP-06 exact-ID assisted lookup
+// against up to LookupMaxPeers configured peers (always forcing ?lookup=false,
+// never following 3xx redirects, and cryptographically verifying the response).
+func (s *RelayServer) lookupFromPeers(ctx context.Context, id string) ([]byte, bool) {
+	if s.lookupClient == nil || len(s.cfg.Peers) == 0 {
+		return nil, false
+	}
+	maxPeers := s.cfg.LookupMaxPeers
+	if maxPeers <= 0 {
+		maxPeers = 3
+	}
+	if maxPeers > len(s.cfg.Peers) {
+		maxPeers = len(s.cfg.Peers)
+	}
+	timeout := time.Duration(s.cfg.LookupTimeoutMs) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+
+	for _, peer := range s.cfg.Peers[:maxPeers] {
+		reqCtx, cancel := context.WithTimeout(ctx, timeout)
+		endpoint := strings.TrimRight(peer, "/") + "/events/" + id + "?lookup=false"
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		resp, err := s.lookupClient.Do(req)
+		if err != nil {
+			cancel()
+			continue
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, s.cfg.Limits.EventBytes+1))
+		_ = resp.Body.Close()
+		cancel()
+
+		if rerr != nil || resp.StatusCode != http.StatusOK || int64(len(raw)) > s.cfg.Limits.EventBytes {
+			continue
+		}
+		ev, verr := protocol.ParseAndVerifyEvent(raw, int(s.cfg.Limits.JSONDepth))
+		if verr != nil || ev.ID != id {
+			continue
+		}
+		if _, kerr := protocol.ValidateEventKind(ev); kerr != nil {
+			continue
+		}
+		return ev.Canonical, true
+	}
+	return nil, false
 }
 
 func (s *RelayServer) handleQuery(w http.ResponseWriter, r *http.Request) {

@@ -45,6 +45,29 @@ func TestConfigInvariants(t *testing.T) {
 		t.Fatalf("expected tor_socks5_addr requirement error for sync_recovery, got %v", err)
 	}
 
+	// onion_only self_announcement MUST NOT allow clearnet https transports (MIP-06 anonymity guard).
+	onionClearAnn := DefaultConfig()
+	onionClearAnn.NetworkMode = NetworkModeOnionOnly
+	onionClearAnn.SelfAnnouncement = SelfAnnouncementConfig{
+		Enabled:    true,
+		TTLSeconds: 3600,
+		Transports: []RelayTransportConfig{{Type: "https", URL: "https://leak.example"}},
+	}
+	if err := onionClearAnn.Validate(); err == nil || !strings.Contains(err.Error(), "non-onion") {
+		t.Fatalf("expected onion_only clearnet self_announcement rejected, got %v", err)
+	}
+
+	// onion_only with lookup_enabled and peers requires tor_socks5_addr.
+	onionLookup := DefaultConfig()
+	onionLookup.NetworkMode = NetworkModeOnionOnly
+	onionLookup.Propagation.Enabled = false
+	onionLookup.SyncRecovery.Enabled = false
+	onionLookup.LookupEnabled = true
+	onionLookup.Peers = []string{"http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:8080"}
+	if err := onionLookup.Validate(); err == nil || !strings.Contains(err.Error(), "tor_socks5_addr") {
+		t.Fatalf("expected tor_socks5_addr error for lookup_enabled, got %v", err)
+	}
+
 	// onion_only filters out scope="ip" rate limits automatically.
 	onion.TorSOCKS5Addr = "127.0.0.1:9050"
 	if err := onion.Validate(); err != nil {

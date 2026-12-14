@@ -98,7 +98,14 @@ func main() {
 
 	handler := server.New(cfg, store, prop)
 
-	// Background maintenance: retention/tombstone sweep (60s) and stateless PoW secret rotation (30m).
+	if cfg.SelfAnnouncement.Enabled {
+		if _, err := handler.PublishSelfAnnouncement(); err != nil {
+			log.Fatalf("publish self announcement: %v", err)
+		}
+	}
+
+	// Background maintenance: retention/tombstone sweep (60s), stateless PoW secret rotation (30m),
+	// and optional kind 4 self-announcement renewal before expiry.
 	maintStop := make(chan struct{})
 	var maintWG sync.WaitGroup
 	maintWG.Add(1)
@@ -108,12 +115,26 @@ func main() {
 		powTicker := time.NewTicker(30 * time.Minute)
 		defer sweepTicker.Stop()
 		defer powTicker.Stop()
+
+		var announceC <-chan time.Time
+		if cfg.SelfAnnouncement.Enabled {
+			refresh := time.Duration(cfg.SelfAnnouncement.TTLSeconds/2) * time.Second
+			if refresh < 5*time.Minute {
+				refresh = 5 * time.Minute
+			}
+			announceTicker := time.NewTicker(refresh)
+			defer announceTicker.Stop()
+			announceC = announceTicker.C
+		}
+
 		for {
 			select {
 			case <-sweepTicker.C:
 				_ = store.SweepExpired()
 			case <-powTicker.C:
 				handler.RotatePoWSecret()
+			case <-announceC:
+				_, _ = handler.PublishSelfAnnouncement()
 			case <-maintStop:
 				return
 			}

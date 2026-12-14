@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"database/sql"
 	_ "embed"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -116,6 +118,68 @@ func (s *Store) SetClock(fn func() time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.nowFn = fn
+}
+
+// EnsureRelayIdentity loads or generates the relay's persistent Ed25519 identity
+// key stored in the local meta table for signing MIP-06 kind 4 self-announcements.
+func (s *Store) EnsureRelayIdentity() (ed25519.PrivateKey, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ctx := context.Background()
+	seedHex, err := s.q.GetMeta(ctx, "relay_identity_seed")
+	if errors.Is(err, sql.ErrNoRows) {
+		var seed [ed25519.SeedSize]byte
+		if _, rerr := rand.Read(seed[:]); rerr != nil {
+			return nil, "", rerr
+		}
+		seedHex = hex.EncodeToString(seed[:])
+		if ierr := s.q.InsertMeta(ctx, dbgen.InsertMetaParams{
+			Key:   "relay_identity_seed",
+			Value: seedHex,
+		}); ierr != nil {
+			return nil, "", ierr
+		}
+	} else if err != nil {
+		return nil, "", err
+	}
+
+	seedBytes, err := hex.DecodeString(seedHex)
+	if err != nil || len(seedBytes) != ed25519.SeedSize {
+		return nil, "", errors.New("corrupted relay_identity_seed in meta table")
+	}
+	priv := ed25519.NewKeyFromSeed(seedBytes)
+	pubHex := hex.EncodeToString(priv.Public().(ed25519.PublicKey))
+	return priv, pubHex, nil
+}
+
+// NextSelfAnnouncementRevision atomically increments and returns the monotonic
+// revision number used for this relay's signed kind 4 self-announcements.
+func (s *Store) NextSelfAnnouncementRevision() (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ctx := context.Background()
+	var rev int64
+	raw, err := s.q.GetMeta(ctx, "self_announcement_rev")
+	if err == nil {
+		parsed, perr := strconv.ParseInt(raw, 10, 64)
+		if perr != nil || parsed < 0 {
+			return 0, errors.New("corrupted self_announcement_rev in meta table")
+		}
+		rev = parsed
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+
+	rev++
+	if err := s.q.UpsertMeta(ctx, dbgen.UpsertMetaParams{
+		Key:   "self_announcement_rev",
+		Value: strconv.FormatInt(rev, 10),
+	}); err != nil {
+		return 0, err
+	}
+	return rev, nil
 }
 
 func loadOrInitMeta(ctx context.Context, q *dbgen.Queries) (string, []byte, error) {
