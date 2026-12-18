@@ -1,7 +1,6 @@
 package propagation
 
 import (
-	"crypto/ed25519"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -84,7 +83,7 @@ func TestPropagationSolvesMurmPowAndRefusesRedirects(t *testing.T) {
 	w.Start()
 	defer w.Stop()
 
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := protocol.GenerateKey()
 	ev, err := protocol.SignEvent(priv, protocol.UnsignedEvent{
 		Version:   1,
 		CreatedAt: 1710000000,

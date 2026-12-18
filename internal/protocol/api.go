@@ -17,7 +17,7 @@ type InfoResponse struct {
 	Protocol           string                   `json:"protocol"`
 	Versions           []int64                  `json:"versions"`
 	Profiles           []string                 `json:"profiles"`
-	RelayPubkey        string                   `json:"relay_pubkey,omitempty"`
+	RelaySigner        string                   `json:"relay_signer,omitempty"`
 	AcceptedKinds      []int64                  `json:"accepted_kinds"`
 	ValidatedKinds     []int64                  `json:"validated_kinds"`
 	AcceptUnknownKinds bool                     `json:"accept_unknown_kinds"`

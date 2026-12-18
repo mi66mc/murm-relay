@@ -2,8 +2,6 @@ package storage
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,11 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
+
 	"github.com/mi66mc/murm-relay/internal/cursor"
 	"github.com/mi66mc/murm-relay/internal/protocol"
 )
 
-func mustPubEvent(t *testing.T, priv ed25519.PrivateKey, pub string, rev int64, status string, createdAt int64, body any) (*protocol.Event, *protocol.PublicationMeta) {
+func mustPubEvent(t *testing.T, priv *mldsa65.PrivateKey, pub string, rev int64, status string, createdAt int64, body any) (*protocol.Event, *protocol.PublicationMeta) {
 	t.Helper()
 	ev, err := protocol.SignEvent(priv, protocol.UnsignedEvent{
 		Version:   1,
@@ -52,7 +52,7 @@ func TestThreeStateTombstonesAndOrphanReclamation(t *testing.T) {
 	defer func() { _ = st.Close() }()
 	st.SetClock(func() time.Time { return now })
 
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := protocol.GenerateKey()
 	codec := cursor.NewCodec(st.CursorSecret(), "relay-test")
 
 	retLong := int64(100)
@@ -143,7 +143,7 @@ func TestWithdrawalSelectionBeforeFilterAndKeysetPagination(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := protocol.GenerateKey()
 	codec := cursor.NewCodec(st.CursorSecret(), "relay-test")
 	pol := protocol.KindPolicy{EventBytes: 65536}
 
@@ -236,7 +236,7 @@ func TestSyncAdmissionOrderFindsLateOldEvent(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := protocol.GenerateKey()
 	codec := cursor.NewCodec(st.CursorSecret(), "relay-test")
 	pol := protocol.KindPolicy{EventBytes: 65536}
 
@@ -308,7 +308,7 @@ func TestPeerSyncCursorsAndExportBundle(t *testing.T) {
 	}
 
 	// Test ExportBundle skips expired events and emits valid .murm NDJSON lines.
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := protocol.GenerateKey()
 	retShort := int64(30)
 	retLong := int64(600)
 	ev1, pm1 := mustPubEvent(t, priv, "expiring", 1, "published", 1720000000, "short")
@@ -350,7 +350,7 @@ func TestMultiKindCurrentViewAndRelayAnnouncements(t *testing.T) {
 	defer func() { _ = st.Close() }()
 	st.SetClock(func() time.Time { return now })
 
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := protocol.GenerateKey()
 	codec := cursor.NewCodec(st.CursorSecret(), "relay-test")
 	pol := protocol.KindPolicy{EventBytes: 65536}
 
@@ -452,18 +452,18 @@ func TestMIP10DelegationAndRevocationRecoveryFromMaxSafeInt(t *testing.T) {
 	defer func() { _ = st.Close() }()
 	st.SetClock(func() time.Time { return now })
 
-	_, masterPriv, _ := ed25519.GenerateKey(nil)
-	dev1Pub, dev1Priv, _ := ed25519.GenerateKey(nil)
-	dev2Pub, dev2Priv, _ := ed25519.GenerateKey(nil)
-	dev3Pub, dev3Priv, _ := ed25519.GenerateKey(nil)
-	dev1Hex := hex.EncodeToString(dev1Pub)
-	dev2Hex := hex.EncodeToString(dev2Pub)
-	dev3Hex := hex.EncodeToString(dev3Pub)
+	_, masterPriv, _ := protocol.GenerateKey()
+	dev1Pub, dev1Priv, _ := protocol.GenerateKey()
+	dev2Pub, dev2Priv, _ := protocol.GenerateKey()
+	dev3Pub, dev3Priv, _ := protocol.GenerateKey()
+	dev1Hex := protocol.SignerFromPublicKey(dev1Pub)
+	dev2Hex := protocol.SignerFromPublicKey(dev2Pub)
+	dev3Hex := protocol.SignerFromPublicKey(dev3Pub)
 
 	codec := cursor.NewCodec(st.CursorSecret(), "relay-test")
 	pol := protocol.KindPolicy{EventBytes: 65536}
 
-	admit := func(priv ed25519.PrivateKey, u protocol.UnsignedEvent) *protocol.Event {
+	admit := func(priv *mldsa65.PrivateKey, u protocol.UnsignedEvent) *protocol.Event {
 		t.Helper()
 		ev, err := protocol.SignEvent(priv, u)
 		if err != nil {
@@ -627,13 +627,13 @@ func TestMIP10RevocationSurvivesOver512FloodedRevisions(t *testing.T) {
 	defer func() { _ = st.Close() }()
 	st.SetClock(func() time.Time { return now })
 
-	_, masterPriv, _ := ed25519.GenerateKey(nil)
-	devPub, devPriv, _ := ed25519.GenerateKey(nil)
-	devHex := hex.EncodeToString(devPub)
+	_, masterPriv, _ := protocol.GenerateKey()
+	devPub, devPriv, _ := protocol.GenerateKey()
+	devHex := protocol.SignerFromPublicKey(devPub)
 	codec := cursor.NewCodec(st.CursorSecret(), "relay-test")
 	pol := protocol.KindPolicy{EventBytes: 65536}
 
-	admit := func(priv ed25519.PrivateKey, u protocol.UnsignedEvent) *protocol.Event {
+	admit := func(priv *mldsa65.PrivateKey, u protocol.UnsignedEvent) *protocol.Event {
 		ev, err := protocol.SignEvent(priv, u)
 		if err != nil {
 			t.Fatal(err)

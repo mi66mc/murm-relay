@@ -42,7 +42,7 @@ type RelayTransportConfig struct {
 }
 
 // SelfAnnouncementConfig controls automatic signing and periodic renewal of this
-// relay's own MIP-06 kind 4 announcement (and automatic relay_pubkey exposure in GET /info).
+// relay's own MIP-06 kind 4 announcement (and automatic relay_signer exposure in GET /info).
 type SelfAnnouncementConfig struct {
 	Enabled     bool                   `json:"enabled"`
 	Name        string                 `json:"name,omitempty"`
@@ -56,7 +56,7 @@ type Config struct {
 	ListenAddr                string                     `json:"listen_addr"`
 	DBPath                    string                     `json:"db_path"`
 	RelayID                   string                     `json:"relay_id"`
-	RelayPubkey               string                     `json:"relay_pubkey,omitempty"`
+	RelaySigner               string                     `json:"relay_signer,omitempty"`
 	NetworkMode               string                     `json:"network_mode"`       // "clearnet" | "onion_only" | "ohttp"
 	TorSOCKS5Addr             string                     `json:"tor_socks5_addr"`    // required for outbound peers in onion_only mode
 	TrustProxyHeader          bool                       `json:"trust_proxy_header"` // only when behind trusted reverse proxy in clearnet
@@ -215,8 +215,8 @@ func (c *Config) Validate() error {
 	if c.RelayID == "" {
 		return errors.New("relay_id is required")
 	}
-	if c.RelayPubkey != "" && !protocol.IsLowerHex(c.RelayPubkey, 64) {
-		return errors.New("relay_pubkey must be 64 lowercase hexadecimal characters")
+	if c.RelaySigner != "" && !protocol.IsLowerHex(c.RelaySigner, 64) {
+		return errors.New("relay_signer must be 64 lowercase hexadecimal characters")
 	}
 	if c.NetworkMode == "" {
 		c.NetworkMode = NetworkModeClearnet
@@ -459,7 +459,7 @@ func (c *Config) BuildInfoResponse() protocol.InfoResponse {
 		Protocol:           "murm",
 		Versions:           []int64{1},
 		Profiles:           []string{"publications-test-v1"},
-		RelayPubkey:        c.RelayPubkey,
+		RelaySigner:        c.RelaySigner,
 		AcceptedKinds:      accepted,
 		ValidatedKinds:     validated,
 		AcceptUnknownKinds: c.AcceptUnknown,

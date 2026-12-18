@@ -2,20 +2,29 @@ package protocol
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/bits"
 	"strconv"
 	"strings"
+
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 )
 
 const (
-	EventDomainSeparator = "murm-event-v1\x00"
-	PowDomainSeparator   = "murm-pow-v1\x00"
+	SignerDomainSeparator  = "murm-signer-v1\x00"
+	EventDomainSeparator   = "murm-event-v1\x00"
+	PowDomainSeparator     = "murm-pow-v1\x00"
+	MLDSA65SeedSize        = mldsa65.SeedSize      // 32 bytes
+	MLDSA65PublicKeySize   = mldsa65.PublicKeySize // 1,952 bytes
+	MLDSA65SignatureSize   = mldsa65.SignatureSize // 3,309 bytes
+	MLDSA65PublicKeyB64Len = 2603                  // canonical unpadded base64url(1952 bytes)
+	MLDSA65SignatureB64Len = 4412                  // canonical unpadded base64url(3309 bytes)
 )
 
 var (
@@ -31,21 +40,23 @@ type EventPow struct {
 	TargetBits int64
 }
 
-// Event is a verified MIP-01 v1 event with its canonical JSON representation.
+// Event is a verified MIP-01 v1 post-quantum event with its canonical 9-field JSON.
 type Event struct {
 	Version   int64
 	ID        string
 	RawID     [32]byte
-	Signer    string
-	PubKey    ed25519.PublicKey
+	Signer    string // 64 lowercase hex SHA256("murm-signer-v1\0" || raw_public_key)
+	PublicKey string // 2,603-char canonical unpadded base64url ML-DSA-65 public key
+	PubKey    *mldsa65.PublicKey
+	RawPubKey []byte // 1,952 bytes
 	CreatedAt int64
 	Kind      int64
 	Header    map[string]any
 	Content   any
-	Signature string
-	SigBytes  []byte
+	Signature string // 4,412-char canonical unpadded base64url ML-DSA-65 signature
+	SigBytes  []byte // 3,309 bytes
 	Pow       *EventPow
-	Canonical []byte // full 8-field canonical JSON for storage/serving
+	Canonical []byte // full 9-field canonical JSON for storage/serving
 }
 
 // UnsignedEvent contains the 6 signed fields hashed by MIP-02.
@@ -58,9 +69,40 @@ type UnsignedEvent struct {
 	Content   any
 }
 
+// GenerateKey generates a fresh NIST FIPS 204 ML-DSA-65 key pair from CSPRNG.
+func GenerateKey() (*mldsa65.PublicKey, *mldsa65.PrivateKey, error) {
+	return mldsa65.GenerateKey(rand.Reader)
+}
+
+// NewKeyFromSeed deterministically derives a FIPS 204 ML-DSA-65 key pair from a 32-byte seed.
+func NewKeyFromSeed(seed [MLDSA65SeedSize]byte) (*mldsa65.PublicKey, *mldsa65.PrivateKey) {
+	return mldsa65.NewKeyFromSeed(&seed)
+}
+
+// DeriveSignerFingerprint computes the 64-char lowercase hex signer identity
+// fingerprint SHA256("murm-signer-v1\0" || rawPubKey) per MIP-02.
+func DeriveSignerFingerprint(rawPubKey []byte) string {
+	buf := make([]byte, len(SignerDomainSeparator)+len(rawPubKey))
+	copy(buf, SignerDomainSeparator)
+	copy(buf[len(SignerDomainSeparator):], rawPubKey)
+	sum := sha256.Sum256(buf)
+	return hex.EncodeToString(sum[:])
+}
+
+// SignerFromPublicKey returns the 64-hex signer fingerprint of an ML-DSA-65 public key.
+func SignerFromPublicKey(pub *mldsa65.PublicKey) string {
+	return DeriveSignerFingerprint(pub.Bytes())
+}
+
+// SignerFromPrivateKey returns the 64-hex signer fingerprint of an ML-DSA-65 private key.
+func SignerFromPrivateKey(priv *mldsa65.PrivateKey) string {
+	return DeriveSignerFingerprint(priv.Public().(*mldsa65.PublicKey).Bytes())
+}
+
 // ParseAndVerifyEvent parses raw UTF-8 JSON bytes and executes MIP-01 + MIP-02
-// validation in strict order: JSON -> envelope/version -> header.pow shape ->
-// SHA-256 ID -> Ed25519 signature over "murm-event-v1\0" || raw_id.
+// validation in strict order: JSON -> 9-field envelope/version -> strict base64url
+// public_key/signature -> signer fingerprint binding -> header.pow shape ->
+// SHA-256 ID -> FIPS 204 ML-DSA-65 signature over "murm-event-v1\0" || raw_id.
 func ParseAndVerifyEvent(raw []byte, maxDepth int) (*Event, error) {
 	val, err := ParseStrictJSON(raw, maxDepth)
 	if err != nil {
@@ -70,7 +112,7 @@ func ParseAndVerifyEvent(raw []byte, maxDepth int) (*Event, error) {
 }
 
 // ParseStoredEvent parses an already-verified canonical event loaded from trusted
-// local storage without re-running JCS canonicalization, SHA-256, or Ed25519
+// local storage without re-running JCS canonicalization, SHA-256, or ML-DSA-65
 // verification on every read (prevents CPU amplification on query/sync scans).
 func ParseStoredEvent(raw []byte, maxDepth int) (*Event, error) {
 	val, err := ParseStrictJSON(raw, maxDepth)
@@ -93,6 +135,10 @@ func ParseStoredEvent(raw []byte, maxDepth int) (*Event, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: missing stored signer", ErrInvalidEvent)
 	}
+	pubKeyStr, ok := obj["public_key"].(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: missing stored public_key", ErrInvalidEvent)
+	}
 	createdAt, ok := obj["created_at"].(int64)
 	if !ok {
 		return nil, fmt.Errorf("%w: missing stored created_at", ErrInvalidEvent)
@@ -113,6 +159,7 @@ func ParseStoredEvent(raw []byte, maxDepth int) (*Event, error) {
 		Version:   version,
 		ID:        idStr,
 		Signer:    signerStr,
+		PublicKey: pubKeyStr,
 		CreatedAt: createdAt,
 		Kind:      kind,
 		Header:    header,
@@ -142,11 +189,11 @@ func ValidateAndVerifyEventValue(val any) (*Event, error) {
 		return nil, fmt.Errorf("%w: %d", ErrUnsupportedVersion, version)
 	}
 
-	// Exactly 8 top-level fields required; unknown top-level fields rejected.
-	if len(obj) != 8 {
-		return nil, fmt.Errorf("%w: envelope must have exactly 8 fields", ErrInvalidEvent)
+	// Exactly 9 top-level fields required; unknown top-level fields rejected.
+	if len(obj) != 9 {
+		return nil, fmt.Errorf("%w: envelope must have exactly 9 fields", ErrInvalidEvent)
 	}
-	required := []string{"version", "id", "signer", "created_at", "kind", "header", "content", "signature"}
+	required := []string{"version", "id", "signer", "public_key", "created_at", "kind", "header", "content", "signature"}
 	for _, k := range required {
 		if _, exists := obj[k]; !exists {
 			return nil, fmt.Errorf("%w: missing field %q", ErrInvalidEvent, k)
@@ -161,6 +208,14 @@ func ValidateAndVerifyEventValue(val any) (*Event, error) {
 	if !ok || !IsLowerHex(signerStr, 64) {
 		return nil, fmt.Errorf("%w: signer must be 64 lowercase hex chars", ErrInvalidEvent)
 	}
+	pubKeyStr, ok := obj["public_key"].(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: public_key must be a string", ErrInvalidEvent)
+	}
+	rawPubKey, err := decodeStrictBase64URL(pubKeyStr, MLDSA65PublicKeyB64Len, MLDSA65PublicKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("%w: public_key: %v", ErrInvalidEvent, err)
+	}
 	createdAt, ok := obj["created_at"].(int64)
 	if !ok || createdAt < 0 {
 		return nil, fmt.Errorf("%w: created_at must be a non-negative safe integer", ErrInvalidEvent)
@@ -174,8 +229,12 @@ func ValidateAndVerifyEventValue(val any) (*Event, error) {
 		return nil, fmt.Errorf("%w: header must be a JSON object", ErrInvalidEvent)
 	}
 	sigStr, ok := obj["signature"].(string)
-	if !ok || !IsLowerHex(sigStr, 128) {
-		return nil, fmt.Errorf("%w: signature must be 128 lowercase hex chars", ErrInvalidEvent)
+	if !ok {
+		return nil, fmt.Errorf("%w: signature must be a string", ErrInvalidEvent)
+	}
+	sigBytes, err := decodeStrictBase64URL(sigStr, MLDSA65SignatureB64Len, MLDSA65SignatureSize)
+	if err != nil {
+		return nil, fmt.Errorf("%w: signature: %v", ErrInvalidEvent, err)
 	}
 
 	// MIP-01 / MIP-02: if header.pow is present, validate its closed-object shape unconditionally.
@@ -190,7 +249,13 @@ func ValidateAndVerifyEventValue(val any) (*Event, error) {
 
 	content := obj["content"]
 
-	// MIP-02 Step 2-4: Recompute SHA-256 over JCS of the 6-field unsigned object.
+	// MIP-02 Step 3: Verify SHA256("murm-signer-v1\0" || raw_public_key) == signer.
+	computedSigner := DeriveSignerFingerprint(rawPubKey)
+	if subtle.ConstantTimeCompare([]byte(computedSigner), []byte(signerStr)) != 1 {
+		return nil, ErrInvalidSignature
+	}
+
+	// MIP-02 Step 4: Recompute SHA-256 over JCS of the 6-field unsigned object.
 	unsignedMap := map[string]any{
 		"version":    version,
 		"signer":     signerStr,
@@ -209,18 +274,13 @@ func ValidateAndVerifyEventValue(val any) (*Event, error) {
 		return nil, ErrInvalidID
 	}
 
-	// MIP-02 Step 5-6: Decode pubkey + signature and verify Ed25519 over "murm-event-v1\0" || raw_id.
-	pubBytes, err := hex.DecodeString(signerStr)
-	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
+	// MIP-02 Step 5: Unpack ML-DSA-65 public key and verify over "murm-event-v1\0" || raw_id (ctx="").
+	var pubKey mldsa65.PublicKey
+	if err := pubKey.UnmarshalBinary(rawPubKey); err != nil {
 		return nil, ErrInvalidSignature
 	}
-	sigBytes, err := hex.DecodeString(sigStr)
-	if err != nil || len(sigBytes) != ed25519.SignatureSize {
-		return nil, ErrInvalidSignature
-	}
-
 	signingInput := BuildSigningInput(rawID)
-	if !ed25519.Verify(ed25519.PublicKey(pubBytes), signingInput, sigBytes) {
+	if !mldsa65.Verify(&pubKey, signingInput, nil, sigBytes) {
 		return nil, ErrInvalidSignature
 	}
 
@@ -234,7 +294,9 @@ func ValidateAndVerifyEventValue(val any) (*Event, error) {
 		ID:        idStr,
 		RawID:     rawID,
 		Signer:    signerStr,
-		PubKey:    ed25519.PublicKey(pubBytes),
+		PublicKey: pubKeyStr,
+		PubKey:    &pubKey,
+		RawPubKey: rawPubKey,
 		CreatedAt: createdAt,
 		Kind:      kind,
 		Header:    header,
@@ -246,7 +308,7 @@ func ValidateAndVerifyEventValue(val any) (*Event, error) {
 	}, nil
 }
 
-// BuildSigningInput builds the 46-byte MIP-02 domain-separated Ed25519 input:
+// BuildSigningInput builds the 46-byte MIP-02 domain-separated signing input:
 // UTF8("murm-event-v1\0") || raw_id.
 func BuildSigningInput(rawID [32]byte) []byte {
 	out := make([]byte, len(EventDomainSeparator)+32)
@@ -255,13 +317,25 @@ func BuildSigningInput(rawID [32]byte) []byte {
 	return out
 }
 
-// SignEvent hashes and signs an UnsignedEvent under MIP-02.
-func SignEvent(priv ed25519.PrivateKey, u UnsignedEvent) (*Event, error) {
+// SignEvent hashes and signs an UnsignedEvent using hedged (randomized) FIPS 204 ML-DSA-65.
+func SignEvent(priv *mldsa65.PrivateKey, u UnsignedEvent) (*Event, error) {
+	return signEventInternal(priv, u, true)
+}
+
+// SignEventDeterministic hashes and signs an UnsignedEvent using deterministic
+// FIPS 204 ML-DSA-65 (rnd = 0^32, ctx = "") for reproducible test vectors.
+func SignEventDeterministic(priv *mldsa65.PrivateKey, u UnsignedEvent) (*Event, error) {
+	return signEventInternal(priv, u, false)
+}
+
+func signEventInternal(priv *mldsa65.PrivateKey, u UnsignedEvent, randomized bool) (*Event, error) {
 	if u.Version != 1 {
 		return nil, ErrUnsupportedVersion
 	}
-	pub := priv.Public().(ed25519.PublicKey)
-	signerHex := hex.EncodeToString(pub)
+	pub := priv.Public().(*mldsa65.PublicKey)
+	rawPub := pub.Bytes()
+	pubB64 := base64.RawURLEncoding.EncodeToString(rawPub)
+	signerHex := DeriveSignerFingerprint(rawPub)
 	if u.Signer != "" && u.Signer != signerHex {
 		return nil, fmt.Errorf("%w: signer does not match private key", ErrInvalidEvent)
 	}
@@ -282,18 +356,23 @@ func SignEvent(priv ed25519.PrivateKey, u UnsignedEvent) (*Event, error) {
 	}
 	rawID := sha256.Sum256(canonicalUnsigned)
 	idHex := hex.EncodeToString(rawID[:])
-	sig := ed25519.Sign(priv, BuildSigningInput(rawID))
-	sigHex := hex.EncodeToString(sig)
+
+	var sig [MLDSA65SignatureSize]byte
+	if err := mldsa65.SignTo(priv, BuildSigningInput(rawID), nil, randomized, sig[:]); err != nil {
+		return nil, fmt.Errorf("ml-dsa-65 sign: %w", err)
+	}
+	sigB64 := base64.RawURLEncoding.EncodeToString(sig[:])
 
 	full := map[string]any{
 		"version":    u.Version,
 		"id":         idHex,
 		"signer":     signerHex,
+		"public_key": pubB64,
 		"created_at": u.CreatedAt,
 		"kind":       u.Kind,
 		"header":     u.Header,
 		"content":    u.Content,
-		"signature":  sigHex,
+		"signature":  sigB64,
 	}
 	return ValidateAndVerifyEventValue(full)
 }
@@ -398,13 +477,12 @@ func MineSubmissionPoW(ctx context.Context, challenge string, rawID [32]byte, re
 	}
 }
 
-// MineEventPoW mines header.pow for an unsigned event and signs it under MIP-02.
-func MineEventPoW(ctx context.Context, priv ed25519.PrivateKey, u UnsignedEvent, targetBits int) (*Event, error) {
+// MineEventPoW mines header.pow for an unsigned event and signs it under MIP-02 (ML-DSA-65).
+func MineEventPoW(ctx context.Context, priv *mldsa65.PrivateKey, u UnsignedEvent, targetBits int) (*Event, error) {
 	if targetBits <= 0 {
 		return SignEvent(priv, u)
 	}
-	pub := priv.Public().(ed25519.PublicKey)
-	signerHex := hex.EncodeToString(pub)
+	signerHex := SignerFromPrivateKey(priv)
 	if u.Header == nil {
 		u.Header = map[string]any{}
 	}
@@ -435,6 +513,33 @@ func MineEventPoW(ctx context.Context, priv ed25519.PrivateKey, u UnsignedEvent,
 			return SignEvent(priv, u)
 		}
 	}
+}
+
+// decodeStrictBase64URL decodes canonical unpadded RFC 4648 §5 base64url with
+// exact character length, strict alphabet check, zero trailing padding bits,
+// and exact decoded byte length.
+func decodeStrictBase64URL(s string, wantB64Len, wantRawLen int) ([]byte, error) {
+	if len(s) != wantB64Len {
+		return nil, fmt.Errorf("expected %d base64url chars, got %d", wantB64Len, len(s))
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_'
+		if !ok {
+			return nil, errors.New("non-canonical base64url character")
+		}
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(s)
+	if err != nil {
+		return nil, errors.New("non-canonical base64url encoding")
+	}
+	if len(raw) != wantRawLen {
+		return nil, fmt.Errorf("expected %d decoded bytes, got %d", wantRawLen, len(raw))
+	}
+	return raw, nil
 }
 
 // IsLowerHex returns true if s has exact length n and contains only 0-9a-f.

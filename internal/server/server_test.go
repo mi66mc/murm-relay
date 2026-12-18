@@ -4,14 +4,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/ed25519"
-	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 
 	"github.com/mi66mc/murm-relay/internal/config"
 	"github.com/mi66mc/murm-relay/internal/protocol"
@@ -47,14 +47,14 @@ func TestEndToEndPublishDuplicateFetchQuerySyncAndPoW(t *testing.T) {
 	srv, st := newTestRelay(t, func(c *config.Config) {
 		c.CurrentPowBits = 10
 		c.Pow.DefaultMinBits = 10
-		c.Limits.EventBytes = 4096
-		c.Limits.RequestBytes = 4096
-		c.Limits.ResponseBytes = 16384
+		c.Limits.EventBytes = 16384
+		c.Limits.RequestBytes = 16384
+		c.Limits.ResponseBytes = 32768
 	})
 	srv.SetClock(func() time.Time { return now })
 	st.SetClock(func() time.Time { return now })
 
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := protocol.GenerateKey()
 	ev, err := protocol.SignEvent(priv, protocol.UnsignedEvent{
 		Version:   1,
 		CreatedAt: 1710000000,
@@ -252,7 +252,7 @@ func TestIfNoneMatchReturns304AndPoWRotation(t *testing.T) {
 	srv.SetClock(func() time.Time { return now })
 	st.SetClock(func() time.Time { return now })
 
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := protocol.GenerateKey()
 	ev1, _ := protocol.SignEvent(priv, protocol.UnsignedEvent{
 		Version:   1,
 		CreatedAt: 1_710_000_000,
@@ -354,11 +354,11 @@ func TestTracks1And2EndToEndProfilesCommentsRelaysAndDelegation(t *testing.T) {
 		t.Fatalf("unexpected /info features: %+v", info)
 	}
 
-	_, masterPriv, _ := ed25519.GenerateKey(nil)
-	devPub, devPriv, _ := ed25519.GenerateKey(nil)
-	devHex := hex.EncodeToString(devPub)
+	_, masterPriv, _ := protocol.GenerateKey()
+	devPub, devPriv, _ := protocol.GenerateKey()
+	devHex := protocol.SignerFromPublicKey(devPub)
 
-	postEvent := func(priv ed25519.PrivateKey, u protocol.UnsignedEvent) *protocol.Event {
+	postEvent := func(priv *mldsa65.PrivateKey, u protocol.UnsignedEvent) *protocol.Event {
 		t.Helper()
 		ev, err := protocol.SignEvent(priv, u)
 		if err != nil {
@@ -409,7 +409,7 @@ func TestTracks1And2EndToEndProfilesCommentsRelaysAndDelegation(t *testing.T) {
 	}
 
 	// 3. Kind 4 relay announcement -> served by GET /relays until withdrawn.
-	_, relayPriv, _ := ed25519.GenerateKey(nil)
+	_, relayPriv, _ := protocol.GenerateKey()
 	ann := postEvent(relayPriv, protocol.UnsignedEvent{
 		Version: 1, CreatedAt: 1_720_000_004, Kind: protocol.KindRelayAnnouncement,
 		Header: map[string]any{
@@ -492,7 +492,7 @@ func TestAdaptivePoWTriggersOnBurstAndAcceptsMurmPow(t *testing.T) {
 	srv.SetClock(func() time.Time { return now })
 	st.SetClock(func() time.Time { return now })
 
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := protocol.GenerateKey()
 	makeEv := func(slug string, ts int64) *protocol.Event {
 		ev, err := protocol.SignEvent(priv, protocol.UnsignedEvent{
 			Version: 1, CreatedAt: ts, Kind: protocol.KindPublication,
@@ -578,7 +578,7 @@ func TestAdaptivePoWTriggersOnBurstAndAcceptsMurmPow(t *testing.T) {
 	}
 }
 
-func TestSelfAnnouncementPublishesAndExposesRelayPubkey(t *testing.T) {
+func TestSelfAnnouncementPublishesAndExposesRelaySigner(t *testing.T) {
 	now := time.Unix(1_720_000_000, 0)
 	srv, st := newTestRelay(t, func(c *config.Config) {
 		c.SelfAnnouncement = config.SelfAnnouncementConfig{
@@ -597,13 +597,13 @@ func TestSelfAnnouncementPublishesAndExposesRelayPubkey(t *testing.T) {
 		t.Fatalf("PublishSelfAnnouncement rev 1 failed: %v", err)
 	}
 
-	// GET /info must expose the exact Ed25519 pubkey that signed kind 4.
+	// GET /info must expose the exact ML-DSA-65 signer fingerprint that signed kind 4.
 	recInfo := httptest.NewRecorder()
 	srv.ServeHTTP(recInfo, httptest.NewRequest(http.MethodGet, "/info", nil))
 	var info protocol.InfoResponse
 	_ = json.Unmarshal(recInfo.Body.Bytes(), &info)
-	if info.RelayPubkey != ev1.Signer {
-		t.Fatalf("GET /info relay_pubkey mismatch: got %q want %q", info.RelayPubkey, ev1.Signer)
+	if info.RelaySigner != ev1.Signer {
+		t.Fatalf("GET /info relay_signer mismatch: got %q want %q", info.RelaySigner, ev1.Signer)
 	}
 
 	// GET /relays must return the self-announcement.
@@ -624,7 +624,7 @@ func TestSelfAnnouncementPublishesAndExposesRelayPubkey(t *testing.T) {
 
 func TestOneHopAssistedLookupVerifiesAndBlocksRecursion(t *testing.T) {
 	now := time.Unix(1_720_000_000, 0)
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := protocol.GenerateKey()
 	ev, _ := protocol.SignEvent(priv, protocol.UnsignedEvent{
 		Version: 1, CreatedAt: 1_720_000_000, Kind: protocol.KindPublication,
 		Header:  map[string]any{"publication": "remote-doc", "revision": int64(1), "status": "published"},

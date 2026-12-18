@@ -3,7 +3,7 @@ package protocol
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"strings"
@@ -12,20 +12,24 @@ import (
 
 func TestMIP02CanonicalEventVector(t *testing.T) {
 	const (
-		seedHex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
-		pubHex  = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
-		idHex   = "945708370d265a3825922c890b2ac7f09fb0d5a68fa5e12e9b768ec0e3790791"
-		inHex   = "6d75726d2d6576656e742d763100945708370d265a3825922c890b2ac7f09fb0d5a68fa5e12e9b768ec0e3790791"
-		sigHex  = "d30f034ebad9ab92134afa4949a64620c16544c220deaf0cfdb76797629b8c87570834b45f8602cec2bf5e7629a4953489ae1177dcfb9d86b1d6c0f2181cf200"
+		seedHex   = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+		signerHex = "f0c4a8bd7a2ce8bd826bc0a0e511ef7f1587728a5309ca38b9c902a87ed89709"
+		idHex     = "347b26530c6c4e776f0f33c9dee99f9e06690125dd6fb829964c5304cb94ed23"
+		inHex     = "6d75726d2d6576656e742d763100347b26530c6c4e776f0f33c9dee99f9e06690125dd6fb829964c5304cb94ed23"
+		sigSHA256 = "fcc084259f6083d8052367cfd772190205fab9546b64f2b6318808c50995beb2"
+		pkPrefix  = "KEFSipXlzaNdmbyNeXd0tXeyVMoGgN5aB7D9t1hptaalufbg"
+		sigPrefix = "76uuPhNQNO8IOLPoq8nrKzI3PXLRuY6-hQUjMcJjtNOJD2l4"
 	)
 
-	seed, err := hex.DecodeString(seedHex)
+	seedSlice, err := hex.DecodeString(seedHex)
 	if err != nil {
 		t.Fatal(err)
 	}
-	priv := ed25519.NewKeyFromSeed(seed)
+	var seed [MLDSA65SeedSize]byte
+	copy(seed[:], seedSlice)
+	_, priv := NewKeyFromSeed(seed)
 
-	ev, err := SignEvent(priv, UnsignedEvent{
+	ev, err := SignEventDeterministic(priv, UnsignedEvent{
 		Version:   1,
 		CreatedAt: 1710000000,
 		Kind:      1,
@@ -37,10 +41,13 @@ func TestMIP02CanonicalEventVector(t *testing.T) {
 		Content: "Hello Murm.",
 	})
 	if err != nil {
-		t.Fatalf("SignEvent failed: %v", err)
+		t.Fatalf("SignEventDeterministic failed: %v", err)
 	}
-	if ev.Signer != pubHex {
-		t.Fatalf("signer mismatch: got %s want %s", ev.Signer, pubHex)
+	if ev.Signer != signerHex {
+		t.Fatalf("signer mismatch: got %s want %s", ev.Signer, signerHex)
+	}
+	if len(ev.PublicKey) != MLDSA65PublicKeyB64Len || !strings.HasPrefix(ev.PublicKey, pkPrefix) {
+		t.Fatalf("unexpected public_key len=%d prefix=%s", len(ev.PublicKey), ev.PublicKey[:48])
 	}
 	if ev.ID != idHex {
 		t.Fatalf("id mismatch: got %s want %s", ev.ID, idHex)
@@ -48,18 +55,23 @@ func TestMIP02CanonicalEventVector(t *testing.T) {
 	if gotIn := hex.EncodeToString(BuildSigningInput(ev.RawID)); gotIn != inHex {
 		t.Fatalf("signing_input mismatch: got %s want %s", gotIn, inHex)
 	}
-	if ev.Signature != sigHex {
-		t.Fatalf("signature mismatch: got %s want %s", ev.Signature, sigHex)
+	if len(ev.Signature) != MLDSA65SignatureB64Len || !strings.HasPrefix(ev.Signature, sigPrefix) {
+		t.Fatalf("unexpected signature len=%d", len(ev.Signature))
+	}
+	gotSigHash := sha256.Sum256(ev.SigBytes)
+	if hex.EncodeToString(gotSigHash[:]) != sigSHA256 {
+		t.Fatalf("signature sha256 mismatch: got %x want %s", gotSigHash, sigSHA256)
 	}
 
 	// Re-parse with completely reordered keys and formatting whitespace.
 	raw := []byte(`{
-		"signature": "` + sigHex + `",
+		"signature": "` + ev.Signature + `",
+		"public_key": "` + ev.PublicKey + `",
 		"content": "Hello Murm.",
 		"header": { "status": "published", "revision": 1.0, "publication": "hello-murm" },
 		"kind": 1e0,
 		"created_at": 1710000000,
-		"signer": "` + pubHex + `",
+		"signer": "` + signerHex + `",
 		"id": "` + idHex + `",
 		"version": 1
 	}`)
@@ -70,25 +82,41 @@ func TestMIP02CanonicalEventVector(t *testing.T) {
 	if parsed.ID != idHex {
 		t.Fatalf("parsed ID mismatch: %s", parsed.ID)
 	}
+
+	// Signer / public_key binding mismatch MUST fail with ErrInvalidSignature.
+	otherPub, _, _ := GenerateKey()
+	wrongSigner := SignerFromPublicKey(otherPub)
+	rawWrongBind := strings.Replace(string(ev.Canonical), signerHex, wrongSigner, 1)
+	if _, err := ParseAndVerifyEvent([]byte(rawWrongBind), 32); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature on signer/public_key mismatch, got %v", err)
+	}
+
+	// Non-canonical base64url trailing bits in public_key MUST be rejected.
+	// MLDSA65PublicKeySize=1952 (1952%3==2 -> last char has 2 trailing bits that must be 0).
+	last := ev.PublicKey[len(ev.PublicKey)-1]
+	nonCanon := ev.PublicKey[:len(ev.PublicKey)-1] + string(last+1)
+	if _, err := decodeStrictBase64URL(nonCanon, MLDSA65PublicKeyB64Len, MLDSA65PublicKeySize); err == nil {
+		t.Fatalf("expected non-canonical base64url trailing bits to be rejected")
+	}
 }
 
 func TestMIP02SubmissionPoWVector(t *testing.T) {
 	const (
-		rawIDHex = "945708370d265a3825922c890b2ac7f09fb0d5a68fa5e12e9b768ec0e3790791"
-		inHex    = "6d75726d2d706f772d7631006578616d706c652d6368616c6c656e67652d303100945708370d265a3825922c890b2ac7f09fb0d5a68fa5e12e9b768ec0e37907910037303832"
-		hashHex  = "00005e940d48d31a69ea545f9b5d7d014405b279d8501255b090c56135836a87"
+		rawIDHex = "347b26530c6c4e776f0f33c9dee99f9e06690125dd6fb829964c5304cb94ed23"
+		inHex    = "6d75726d2d706f772d7631006578616d706c652d6368616c6c656e67652d303100347b26530c6c4e776f0f33c9dee99f9e06690125dd6fb829964c5304cb94ed2300343433393331"
+		hashHex  = "0000844a2744a9ab591974695acde7b657efe41be94deaa3de30fb00fc148f30"
 	)
 	rawIDSlice, _ := hex.DecodeString(rawIDHex)
 	var rawID [32]byte
 	copy(rawID[:], rawIDSlice)
 
-	challenge, nonce, err := ParseMurmPowHeader("example-challenge-01:7082")
+	challenge, nonce, err := ParseMurmPowHeader("example-challenge-01:443931")
 	if err != nil {
 		t.Fatalf("ParseMurmPowHeader failed: %v", err)
 	}
 	in := SubmissionPoWInput(challenge, rawID, nonce)
-	if len(in) != 70 {
-		t.Fatalf("expected 70-byte submission input, got %d", len(in))
+	if len(in) != 72 {
+		t.Fatalf("expected 72-byte submission input, got %d", len(in))
 	}
 	if hex.EncodeToString(in) != inHex {
 		t.Fatalf("submission input mismatch: %s", hex.EncodeToString(in))
@@ -97,8 +125,8 @@ func TestMIP02SubmissionPoWVector(t *testing.T) {
 	if hex.EncodeToString(h[:]) != hashHex {
 		t.Fatalf("submission hash mismatch: %s", hex.EncodeToString(h[:]))
 	}
-	if lzb := LeadingZeroBits(h[:]); lzb != 17 {
-		t.Fatalf("expected 17 leading zero bits, got %d", lzb)
+	if lzb := LeadingZeroBits(h[:]); lzb != 16 {
+		t.Fatalf("expected 16 leading zero bits, got %d", lzb)
 	}
 }
 
@@ -160,7 +188,7 @@ func TestJCSUTF16Ordering(t *testing.T) {
 }
 
 func TestEventPowValidationAndMining(t *testing.T) {
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := GenerateKey()
 	ev, err := MineEventPoW(context.Background(), priv, UnsignedEvent{
 		Version:   1,
 		CreatedAt: 1710000000,
@@ -198,7 +226,7 @@ func TestEventPowValidationAndMining(t *testing.T) {
 }
 
 func TestPublicationValidationAndBundle(t *testing.T) {
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := GenerateKey()
 	ev, err := SignEvent(priv, UnsignedEvent{
 		Version:   1,
 		CreatedAt: 1710000000,
@@ -238,7 +266,7 @@ func TestPublicationValidationAndBundle(t *testing.T) {
 	buf.WriteString(`{"broken":true}` + "\n")
 
 	var got []*Event
-	res, err := ReadBundle(&buf, BundleOptions{MaxLineBytes: 4096}, func(e *Event) error {
+	res, err := ReadBundle(&buf, BundleOptions{MaxLineBytes: 16384}, func(e *Event) error {
 		got = append(got, e)
 		return nil
 	})

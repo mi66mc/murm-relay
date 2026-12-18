@@ -2,7 +2,6 @@ package storage
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"database/sql"
 	_ "embed"
@@ -15,8 +14,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	_ "modernc.org/sqlite"
 
+	"github.com/mi66mc/murm-relay/internal/protocol"
 	"github.com/mi66mc/murm-relay/internal/storage/dbgen"
 )
 
@@ -120,16 +121,16 @@ func (s *Store) SetClock(fn func() time.Time) {
 	s.nowFn = fn
 }
 
-// EnsureRelayIdentity loads or generates the relay's persistent Ed25519 identity
-// key stored in the local meta table for signing MIP-06 kind 4 self-announcements.
-func (s *Store) EnsureRelayIdentity() (ed25519.PrivateKey, string, error) {
+// EnsureRelayIdentity loads or generates the relay's persistent NIST FIPS 204
+// ML-DSA-65 identity key (32-byte seed in meta) and returns (priv, 64-hex signer).
+func (s *Store) EnsureRelayIdentity() (*mldsa65.PrivateKey, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	ctx := context.Background()
 	seedHex, err := s.q.GetMeta(ctx, "relay_identity_seed")
 	if errors.Is(err, sql.ErrNoRows) {
-		var seed [ed25519.SeedSize]byte
+		var seed [protocol.MLDSA65SeedSize]byte
 		if _, rerr := rand.Read(seed[:]); rerr != nil {
 			return nil, "", rerr
 		}
@@ -145,12 +146,13 @@ func (s *Store) EnsureRelayIdentity() (ed25519.PrivateKey, string, error) {
 	}
 
 	seedBytes, err := hex.DecodeString(seedHex)
-	if err != nil || len(seedBytes) != ed25519.SeedSize {
+	if err != nil || len(seedBytes) != protocol.MLDSA65SeedSize {
 		return nil, "", errors.New("corrupted relay_identity_seed in meta table")
 	}
-	priv := ed25519.NewKeyFromSeed(seedBytes)
-	pubHex := hex.EncodeToString(priv.Public().(ed25519.PublicKey))
-	return priv, pubHex, nil
+	var seed [protocol.MLDSA65SeedSize]byte
+	copy(seed[:], seedBytes)
+	pub, priv := protocol.NewKeyFromSeed(seed)
+	return priv, protocol.SignerFromPublicKey(pub), nil
 }
 
 // NextSelfAnnouncementRevision atomically increments and returns the monotonic
