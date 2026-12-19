@@ -1,14 +1,12 @@
 package protocol
 
 import (
-	"crypto/ed25519"
-	"encoding/hex"
 	"strings"
 	"testing"
 )
 
 func TestValidateProfileKind0(t *testing.T) {
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := GenerateKey()
 
 	ev, err := SignEvent(priv, UnsignedEvent{
 		Version:   1,
@@ -44,7 +42,7 @@ func TestValidateProfileKind0(t *testing.T) {
 }
 
 func TestValidateCommentKind2(t *testing.T) {
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := GenerateKey()
 	target := strings.Repeat("a", 64)
 
 	ev, _ := SignEvent(priv, UnsignedEvent{
@@ -80,7 +78,7 @@ func TestValidateCommentKind2(t *testing.T) {
 }
 
 func TestValidateRelayAnnouncementKind4AndRelayListKind5(t *testing.T) {
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := GenerateKey()
 	onionURL := "http://" + strings.Repeat("a", 56) + ".onion:8080"
 
 	// Valid kind 4 announcement with both https and onion transports.
@@ -148,10 +146,10 @@ func TestValidateRelayAnnouncementKind4AndRelayListKind5(t *testing.T) {
 }
 
 func TestValidateDelegationKind6AndRevocationKind7(t *testing.T) {
-	masterPub, masterPriv, _ := ed25519.GenerateKey(nil)
-	devPub, _, _ := ed25519.GenerateKey(nil)
-	devHex := hex.EncodeToString(devPub)
-	masterHex := hex.EncodeToString(masterPub)
+	masterPub, masterPriv, _ := GenerateKey()
+	devPub, _, _ := GenerateKey()
+	devHex := SignerFromPublicKey(devPub)
+	masterHex := SignerFromPublicKey(masterPub)
 
 	// Valid kind 6 delegation.
 	ev6, _ := SignEvent(masterPriv, UnsignedEvent{

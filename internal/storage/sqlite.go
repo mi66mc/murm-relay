@@ -2,7 +2,6 @@ package storage
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"database/sql"
 	_ "embed"
@@ -15,8 +14,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	_ "modernc.org/sqlite"
 
+	"github.com/mi66mc/murm-relay/internal/protocol"
 	"github.com/mi66mc/murm-relay/internal/storage/dbgen"
 )
 
@@ -29,7 +30,10 @@ var (
 	ErrOversizedServableEvent     = errors.New("servable event exceeds response_bytes limit")
 	ErrNotFound                   = errors.New("event not found")
 	ErrUnauthorizedDelegation     = errors.New("delegation revoked or out of scope")
+	ErrLegacyDatabase             = errors.New("legacy pre-ML-DSA-65 database detected: archive or remove database before starting")
 )
+
+const currentProtocolCrypto = "ml-dsa-65"
 
 // Store wraps SQLite WAL storage backed by sqlc-generated typed queries.
 type Store struct {
@@ -83,6 +87,10 @@ func Open(opts Options) (*Store, error) {
 	}
 
 	q := dbgen.New(db)
+	if err := ensureCryptoEpoch(context.Background(), db, q); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	epoch, secret, err := loadOrInitMeta(context.Background(), q)
 	if err != nil {
 		_ = db.Close()
@@ -120,16 +128,16 @@ func (s *Store) SetClock(fn func() time.Time) {
 	s.nowFn = fn
 }
 
-// EnsureRelayIdentity loads or generates the relay's persistent Ed25519 identity
-// key stored in the local meta table for signing MIP-06 kind 4 self-announcements.
-func (s *Store) EnsureRelayIdentity() (ed25519.PrivateKey, string, error) {
+// EnsureRelayIdentity loads or generates the relay's persistent NIST FIPS 204
+// ML-DSA-65 identity key (32-byte seed in meta) and returns (priv, 64-hex signer).
+func (s *Store) EnsureRelayIdentity() (*mldsa65.PrivateKey, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	ctx := context.Background()
 	seedHex, err := s.q.GetMeta(ctx, "relay_identity_seed")
 	if errors.Is(err, sql.ErrNoRows) {
-		var seed [ed25519.SeedSize]byte
+		var seed [protocol.MLDSA65SeedSize]byte
 		if _, rerr := rand.Read(seed[:]); rerr != nil {
 			return nil, "", rerr
 		}
@@ -145,12 +153,13 @@ func (s *Store) EnsureRelayIdentity() (ed25519.PrivateKey, string, error) {
 	}
 
 	seedBytes, err := hex.DecodeString(seedHex)
-	if err != nil || len(seedBytes) != ed25519.SeedSize {
+	if err != nil || len(seedBytes) != protocol.MLDSA65SeedSize {
 		return nil, "", errors.New("corrupted relay_identity_seed in meta table")
 	}
-	priv := ed25519.NewKeyFromSeed(seedBytes)
-	pubHex := hex.EncodeToString(priv.Public().(ed25519.PublicKey))
-	return priv, pubHex, nil
+	var seed [protocol.MLDSA65SeedSize]byte
+	copy(seed[:], seedBytes)
+	pub, priv := protocol.NewKeyFromSeed(seed)
+	return priv, protocol.SignerFromPublicKey(pub), nil
 }
 
 // NextSelfAnnouncementRevision atomically increments and returns the monotonic
@@ -180,6 +189,34 @@ func (s *Store) NextSelfAnnouncementRevision() (int64, error) {
 		return 0, err
 	}
 	return rev, nil
+}
+
+func ensureCryptoEpoch(ctx context.Context, db *sql.DB, q *dbgen.Queries) error {
+	val, err := q.GetMeta(ctx, "protocol_crypto")
+	if err == nil {
+		if val != currentProtocolCrypto {
+			return fmt.Errorf("%w (found %q, want %q)", ErrLegacyDatabase, val, currentProtocolCrypto)
+		}
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	var evCount, psCount int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&evCount); err != nil {
+		return err
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM publication_states`).Scan(&psCount); err != nil {
+		return err
+	}
+	if evCount > 0 || psCount > 0 {
+		return ErrLegacyDatabase
+	}
+	return q.InsertMeta(ctx, dbgen.InsertMetaParams{
+		Key:   "protocol_crypto",
+		Value: currentProtocolCrypto,
+	})
 }
 
 func loadOrInitMeta(ctx context.Context, q *dbgen.Queries) (string, []byte, error) {

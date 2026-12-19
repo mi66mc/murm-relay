@@ -16,7 +16,7 @@ cmd/
   murm-relay/          Relay server binary
   murm-bridge/         Stateless RAM-only stealth bridge binary
 internal/
-  protocol/            Zero-I/O strict JSON, JCS (UTF-16), Ed25519, PoW, MIP-04, .murm NDJSON
+  protocol/            Zero-I/O strict JSON, JCS (UTF-16), FIPS 204 ML-DSA-65, PoW, MIP-04/06/10/11, .murm NDJSON
   config/              JSON config loader and startup safety invariants
   pow/                 Stateless rotating-secret HMAC PoW challenge issuer/verifier
   ratelimit/           In-memory UTC fixed-window rate limiter
@@ -123,7 +123,7 @@ To hide the core relay's real IP and keep clearnet domains disposable:
 ## Protocol & Security Highlights
 
 - **Strict JSON (`MIP-01`):** Rejects duplicate object keys at any depth, lone UTF-16 surrogates, floating-point numbers, and lossy rounding (`0.99999999999999999`). Numbers are restricted to exact safe integers (`-(2^53 - 1)` to `2^53 - 1`).
-- **JCS + Ed25519 (`MIP-02`):** RFC 8785 UTF-16 code-unit key sorting, SHA-256 `id`, 46-byte domain-separated signing (`"murm-event-v1\0" || raw_id`), standard RFC 8032 `S < L` verification, plus `header.pow` and 70-byte `murm-pow-v1\0` submission PoW verified against exact MIP-02 test vectors.
+- **JCS + Post-Quantum ML-DSA-65 (`MIP-01` / `MIP-02`):** Nine-field self-contained envelope (`signer` = 64-hex SHA-256 fingerprint of the 1,952-byte `public_key` in canonical unpadded base64url, plus 3,309-byte `signature`), RFC 8785 UTF-16 code-unit key sorting, SHA-256 `id`, 46-byte domain-separated signing (`"murm-event-v1\0" || raw_id`) with pure **NIST FIPS 204 ML-DSA-65** (`ctx = ""`), plus `header.pow` and `murm-pow-v1\0` submission PoW verified against exact MIP-02 test vectors.
 - **POST-Only HTTP (`MIP-03`):** `POST /events`, `GET /events/{id}` (immutable `ETag`, `Cache-Control`, `If-None-Match` `304 Not Modified`, and optional opt-in one-hop `?lookup=true`), `POST /events/query` (live keyset pagination with `limit` unbound from cursor), `POST /events/sync`, `GET /info`, `GET /relays` (with optional auto-signed `kind: 4` `self_announcement`), configurable CORS allowlists, streaming `gzip` cutoff against decompression bombs, and startup `response_bytes` invariants against sync poison pills.
 - **Permissionless Anti-Spam (`MIP-02` / `MIP-03`):** Optional PoW supports both portable `header.pow` and stateless rotating-secret HMAC `422 pow_required` challenges (`Murm-Pow: <challenge>:<nonce>`), plus an optional RAM-only **adaptive PoW controller** (`adaptive_pow`) that automatically escalates difficulty under publish floods and cools back down during quiet windows without logging client IPs.
 - **Validated Kinds (`MIP-04`, `MIP-06`, `MIP-10`, `MIP-11`):**

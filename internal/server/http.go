@@ -85,13 +85,13 @@ func (s *RelayServer) SetLookupHTTPClient(c *http.Client) {
 }
 
 // PublishSelfAnnouncement signs and stores this relay's own MIP-06 kind 4
-// announcement using its persistent Ed25519 identity key, updates GET /info
-// relay_pubkey, and enqueues propagation to peers.
+// announcement using its persistent ML-DSA-65 identity key, updates GET /info
+// relay_signer, and enqueues propagation to peers.
 func (s *RelayServer) PublishSelfAnnouncement() (*protocol.Event, error) {
 	if !s.cfg.SelfAnnouncement.Enabled {
 		return nil, nil
 	}
-	priv, pubHex, err := s.store.EnsureRelayIdentity()
+	priv, signerHex, err := s.store.EnsureRelayIdentity()
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +152,7 @@ func (s *RelayServer) PublishSelfAnnouncement() (*protocol.Event, error) {
 	}
 
 	s.infoMu.Lock()
-	s.info.RelayPubkey = pubHex
+	s.info.RelaySigner = signerHex
 	s.infoMu.Unlock()
 
 	if s.prop != nil {

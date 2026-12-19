@@ -2,13 +2,14 @@ package syncer
 
 import (
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 
 	"github.com/mi66mc/murm-relay/internal/config"
 	"github.com/mi66mc/murm-relay/internal/protocol"
@@ -31,7 +32,7 @@ func openMemStore(t *testing.T, cfg config.Config) *storage.Store {
 	return st
 }
 
-func signPub(t *testing.T, priv ed25519.PrivateKey, pub string, rev int64, createdAt int64, body string) (*protocol.Event, *protocol.PublicationMeta) {
+func signPub(t *testing.T, priv *mldsa65.PrivateKey, pub string, rev int64, createdAt int64, body string) (*protocol.Event, *protocol.PublicationMeta) {
 	t.Helper()
 	ev, err := protocol.SignEvent(priv, protocol.UnsignedEvent{
 		Version:   1,
@@ -56,7 +57,7 @@ func signPub(t *testing.T, priv ed25519.PrivateKey, pub string, rev int64, creat
 
 func TestSyncRecoveryCatchUpResumeAndCursorExpiredReset(t *testing.T) {
 	now := time.Unix(1_710_000_000, 0)
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := protocol.GenerateKey()
 
 	// Peer relay A with 3 admitted events.
 	cfgA := config.DefaultConfig()
@@ -185,7 +186,7 @@ func TestSyncRecoveryCatchUpResumeAndCursorExpiredReset(t *testing.T) {
 
 func TestSyncRejectsForgedBatchWithoutAdvancingCursor(t *testing.T) {
 	now := time.Unix(1_710_000_000, 0)
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := protocol.GenerateKey()
 
 	evGood, _ := signPub(t, priv, "good", 1, 1_710_000_000, "legit")
 	evBad, _ := signPub(t, priv, "bad", 1, 1_710_000_001, "tamper")

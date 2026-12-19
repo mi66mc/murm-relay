@@ -2,7 +2,6 @@ package bridge
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -96,7 +95,7 @@ func TestStealthBridgeBlocksActiveProbesAndForwardsValidTraffic(t *testing.T) {
 	}
 
 	// 3. Valid prefixed POST /<secret>/events preserves prefix in Location header!
-	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv, _ := protocol.GenerateKey()
 	ev, _ := protocol.SignEvent(priv, protocol.UnsignedEvent{
 		Version:   1,
 		CreatedAt: 1710000000,
