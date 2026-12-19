@@ -2,9 +2,11 @@ package storage
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -686,4 +688,67 @@ func TestMIP10RevocationSurvivesOver512FloodedRevisions(t *testing.T) {
 	if len(qRes.Events) != 1 || !strings.Contains(string(qRes.Events[0]), masterRev1.ID) {
 		t.Fatalf("expected masterRev1 restored after revoking 520 flooded revisions, got %d events", len(qRes.Events))
 	}
+}
+
+func TestOpenRejectsLegacyPreMLDSA65Database(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+
+	// Simulate an existing pre-ML-DSA-65 SQLite database with stored events and no protocol_crypto meta row.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(schemaSQL); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`
+		INSERT INTO events (id, signer, logical_author, kind, created_at, admitted_at, raw_json, size_bytes)
+		VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+		        'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+		        'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+		        1, 1710000000, 1710000000, '{"version":1}', 13)
+	`); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	if _, err := Open(Options{
+		Path:                        dbPath,
+		MaxStorageBytes:             10 * 1024 * 1024,
+		MaxPublicationStates:        100,
+		PublicationTombstoneSeconds: 300,
+	}); !errors.Is(err, ErrLegacyDatabase) {
+		t.Fatalf("expected ErrLegacyDatabase when opening pre-ML-DSA-65 DB, got %v", err)
+	}
+
+	// Fresh DB must initialize protocol_crypto="ml-dsa-65" and reopen cleanly with events.
+	freshPath := filepath.Join(t.TempDir(), "fresh.db")
+	st, err := Open(Options{
+		Path:                        freshPath,
+		MaxStorageBytes:             10 * 1024 * 1024,
+		MaxPublicationStates:        100,
+		PublicationTombstoneSeconds: 300,
+	})
+	if err != nil {
+		t.Fatalf("fresh Open failed: %v", err)
+	}
+	_, priv, _ := protocol.GenerateKey()
+	ev, pm := mustPubEvent(t, priv, "pq-doc", 1, "published", 1710000000, "hello pq")
+	if _, err := st.AdmitEvent(ev, pm, protocol.KindPolicy{EventBytes: 65536}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	reopened, err := Open(Options{
+		Path:                        freshPath,
+		MaxStorageBytes:             10 * 1024 * 1024,
+		MaxPublicationStates:        100,
+		PublicationTombstoneSeconds: 300,
+	})
+	if err != nil {
+		t.Fatalf("reopen ML-DSA-65 DB failed: %v", err)
+	}
+	_ = reopened.Close()
 }

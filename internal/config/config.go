@@ -15,6 +15,10 @@ const (
 	NetworkModeClearnet  = "clearnet"
 	NetworkModeOnionOnly = "onion_only"
 	NetworkModeOHTTP     = "ohttp"
+
+	// MinEventBytes is the minimum practical event_bytes limit for a 9-field
+	// FIPS 204 ML-DSA-65 envelope (~7.2 KB minimum serialized JSON).
+	MinEventBytes int64 = 8192
 )
 
 // SyncRecoveryConfig controls periodic MIP-06 peer catch-up via POST /events/sync.
@@ -234,6 +238,9 @@ func (c *Config) Validate() error {
 		c.Limits.PublicationStates <= 0 {
 		return errors.New("all positive limits must be > 0")
 	}
+	if c.Limits.EventBytes < MinEventBytes {
+		return fmt.Errorf("event_bytes (%d) must be >= %d for ML-DSA-65 events", c.Limits.EventBytes, MinEventBytes)
+	}
 	if c.Limits.FutureSkewSeconds < 0 || c.Limits.PublicationTombstoneSeconds < 0 {
 		return errors.New("future_skew_seconds and publication_tombstone_seconds must be >= 0")
 	}
@@ -333,8 +340,8 @@ func (c *Config) Validate() error {
 }
 
 func validateKindPolicy(p protocol.KindPolicy) error {
-	if p.EventBytes <= 0 {
-		return errors.New("event_bytes must be > 0")
+	if p.EventBytes < MinEventBytes {
+		return fmt.Errorf("event_bytes (%d) must be >= %d for ML-DSA-65 events", p.EventBytes, MinEventBytes)
 	}
 	if p.RetentionSeconds != nil && *p.RetentionSeconds < 0 {
 		return errors.New("retention_seconds must be >= 0")

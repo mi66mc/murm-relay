@@ -161,12 +161,12 @@ func TestEndToEndPublishDuplicateFetchQuerySyncAndPoW(t *testing.T) {
 
 func TestGzipBombRejectedInStreaming(t *testing.T) {
 	srv, _ := newTestRelay(t, func(c *config.Config) {
-		c.Limits.EventBytes = 1024
-		c.Limits.RequestBytes = 1024
-		c.Limits.ResponseBytes = 8192
+		c.Limits.EventBytes = 8192
+		c.Limits.RequestBytes = 8192
+		c.Limits.ResponseBytes = 16384
 	})
 
-	// Compress 50 KB of zeros -> tiny gzip payload (~100 bytes) expanding far beyond 1024 bytes!
+	// Compress 50 KB of 'A' -> tiny gzip payload (~100 bytes) expanding far beyond 8192 bytes!
 	var gzBuf bytes.Buffer
 	gw := gzip.NewWriter(&gzBuf)
 	_, _ = gw.Write(bytes.Repeat([]byte("A"), 50*1024))

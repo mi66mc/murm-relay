@@ -30,7 +30,10 @@ var (
 	ErrOversizedServableEvent     = errors.New("servable event exceeds response_bytes limit")
 	ErrNotFound                   = errors.New("event not found")
 	ErrUnauthorizedDelegation     = errors.New("delegation revoked or out of scope")
+	ErrLegacyDatabase             = errors.New("legacy pre-ML-DSA-65 database detected: archive or remove database before starting")
 )
+
+const currentProtocolCrypto = "ml-dsa-65"
 
 // Store wraps SQLite WAL storage backed by sqlc-generated typed queries.
 type Store struct {
@@ -84,6 +87,10 @@ func Open(opts Options) (*Store, error) {
 	}
 
 	q := dbgen.New(db)
+	if err := ensureCryptoEpoch(context.Background(), db, q); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	epoch, secret, err := loadOrInitMeta(context.Background(), q)
 	if err != nil {
 		_ = db.Close()
@@ -182,6 +189,34 @@ func (s *Store) NextSelfAnnouncementRevision() (int64, error) {
 		return 0, err
 	}
 	return rev, nil
+}
+
+func ensureCryptoEpoch(ctx context.Context, db *sql.DB, q *dbgen.Queries) error {
+	val, err := q.GetMeta(ctx, "protocol_crypto")
+	if err == nil {
+		if val != currentProtocolCrypto {
+			return fmt.Errorf("%w (found %q, want %q)", ErrLegacyDatabase, val, currentProtocolCrypto)
+		}
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	var evCount, psCount int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&evCount); err != nil {
+		return err
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM publication_states`).Scan(&psCount); err != nil {
+		return err
+	}
+	if evCount > 0 || psCount > 0 {
+		return ErrLegacyDatabase
+	}
+	return q.InsertMeta(ctx, dbgen.InsertMetaParams{
+		Key:   "protocol_crypto",
+		Value: currentProtocolCrypto,
+	})
 }
 
 func loadOrInitMeta(ctx context.Context, q *dbgen.Queries) (string, []byte, error) {

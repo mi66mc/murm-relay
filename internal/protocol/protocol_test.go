@@ -93,10 +93,57 @@ func TestMIP02CanonicalEventVector(t *testing.T) {
 
 	// Non-canonical base64url trailing bits in public_key MUST be rejected.
 	// MLDSA65PublicKeySize=1952 (1952%3==2 -> last char has 2 trailing bits that must be 0).
-	last := ev.PublicKey[len(ev.PublicKey)-1]
-	nonCanon := ev.PublicKey[:len(ev.PublicKey)-1] + string(last+1)
+	const b64URLAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	lastIdx := strings.IndexByte(b64URLAlphabet, ev.PublicKey[len(ev.PublicKey)-1])
+	if lastIdx < 0 {
+		t.Fatalf("unexpected last char in public_key")
+	}
+	nonCanon := ev.PublicKey[:len(ev.PublicKey)-1] + string(b64URLAlphabet[lastIdx^1])
 	if _, err := decodeStrictBase64URL(nonCanon, MLDSA65PublicKeyB64Len, MLDSA65PublicKeySize); err == nil {
 		t.Fatalf("expected non-canonical base64url trailing bits to be rejected")
+	}
+
+	// Padded base64url ('=') and standard base64 chars ('+', '/') MUST be rejected.
+	if _, err := decodeStrictBase64URL(ev.PublicKey+"=", MLDSA65PublicKeyB64Len, MLDSA65PublicKeySize); err == nil {
+		t.Fatalf("expected padded base64url to be rejected")
+	}
+	if _, err := decodeStrictBase64URL("+"+ev.PublicKey[1:], MLDSA65PublicKeyB64Len, MLDSA65PublicKeySize); err == nil {
+		t.Fatalf("expected standard base64 '+' to be rejected")
+	}
+	if _, err := decodeStrictBase64URL("/"+ev.PublicKey[1:], MLDSA65PublicKeyB64Len, MLDSA65PublicKeySize); err == nil {
+		t.Fatalf("expected standard base64 '/' to be rejected")
+	}
+
+	// Tampered ID MUST fail with ErrInvalidID.
+	badID := "0" + idHex[1:]
+	if idHex[0] == '0' {
+		badID = "1" + idHex[1:]
+	}
+	rawBadID := strings.Replace(string(ev.Canonical), idHex, badID, 1)
+	if _, err := ParseAndVerifyEvent([]byte(rawBadID), 32); !errors.Is(err, ErrInvalidID) {
+		t.Fatalf("expected ErrInvalidID on tampered id, got %v", err)
+	}
+
+	// Forged signature with valid signer/public_key/id MUST fail with ErrInvalidSignature.
+	sigIdx := strings.IndexByte(b64URLAlphabet, ev.Signature[0])
+	forgedSig := string(b64URLAlphabet[sigIdx^1]) + ev.Signature[1:]
+	rawBadSig := strings.Replace(string(ev.Canonical), ev.Signature, forgedSig, 1)
+	if _, err := ParseAndVerifyEvent([]byte(rawBadSig), 32); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature on forged signature, got %v", err)
+	}
+
+	// Legacy 8-field Ed25519 event (missing public_key) MUST fail with ErrInvalidEvent.
+	legacy8Field := []byte(`{"version":1,"id":"` + idHex + `","signer":"` + signerHex + `","created_at":1710000000,"kind":1,"header":{},"content":"x","signature":"` + ev.Signature + `"}`)
+	if _, err := ParseAndVerifyEvent(legacy8Field, 32); !errors.Is(err, ErrInvalidEvent) {
+		t.Fatalf("expected ErrInvalidEvent on legacy 8-field envelope, got %v", err)
+	}
+
+	// Nil private key MUST return an error instead of panicking.
+	if _, err := SignEvent(nil, UnsignedEvent{Version: 1}); err == nil {
+		t.Fatalf("expected error on SignEvent(nil, ...)")
+	}
+	if _, err := MineEventPoW(context.Background(), nil, UnsignedEvent{Version: 1}, 4); err == nil {
+		t.Fatalf("expected error on MineEventPoW(ctx, nil, ...)")
 	}
 }
 
@@ -189,19 +236,23 @@ func TestJCSUTF16Ordering(t *testing.T) {
 
 func TestEventPowValidationAndMining(t *testing.T) {
 	_, priv, _ := GenerateKey()
+	origHeader := map[string]any{
+		"publication": "pow-post",
+		"revision":    int64(1),
+		"status":      "published",
+	}
 	ev, err := MineEventPoW(context.Background(), priv, UnsignedEvent{
 		Version:   1,
 		CreatedAt: 1710000000,
 		Kind:      1,
-		Header: map[string]any{
-			"publication": "pow-post",
-			"revision":    int64(1),
-			"status":      "published",
-		},
-		Content: "mined",
+		Header:    origHeader,
+		Content:   "mined",
 	}, 10)
 	if err != nil {
 		t.Fatalf("MineEventPoW failed: %v", err)
+	}
+	if _, mutated := origHeader["pow"]; mutated {
+		t.Fatalf("MineEventPoW must not mutate caller header map")
 	}
 	if !CheckEventPoW(ev, 10) {
 		t.Fatalf("expected PoW >= 10 bits, got %d", LeadingZeroBits(ev.RawID[:]))

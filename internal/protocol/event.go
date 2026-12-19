@@ -329,6 +329,9 @@ func SignEventDeterministic(priv *mldsa65.PrivateKey, u UnsignedEvent) (*Event, 
 }
 
 func signEventInternal(priv *mldsa65.PrivateKey, u UnsignedEvent, randomized bool) (*Event, error) {
+	if priv == nil {
+		return nil, fmt.Errorf("%w: private key is nil", ErrInvalidEvent)
+	}
 	if u.Version != 1 {
 		return nil, ErrUnsupportedVersion
 	}
@@ -479,13 +482,18 @@ func MineSubmissionPoW(ctx context.Context, challenge string, rawID [32]byte, re
 
 // MineEventPoW mines header.pow for an unsigned event and signs it under MIP-02 (ML-DSA-65).
 func MineEventPoW(ctx context.Context, priv *mldsa65.PrivateKey, u UnsignedEvent, targetBits int) (*Event, error) {
+	if priv == nil {
+		return nil, fmt.Errorf("%w: private key is nil", ErrInvalidEvent)
+	}
 	if targetBits <= 0 {
 		return SignEvent(priv, u)
 	}
 	signerHex := SignerFromPrivateKey(priv)
-	if u.Header == nil {
-		u.Header = map[string]any{}
+	hdr := make(map[string]any, len(u.Header)+1)
+	for k, v := range u.Header {
+		hdr[k] = v
 	}
+	u.Header = hdr
 	for n := uint64(0); ; n++ {
 		if n&0xfff == 0 {
 			if err := ctx.Err(); err != nil {

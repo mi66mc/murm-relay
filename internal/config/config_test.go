@@ -13,6 +13,13 @@ func TestConfigInvariants(t *testing.T) {
 		t.Fatalf("default config invalid: %v", err)
 	}
 
+	// event_bytes too small for a single ML-DSA-65 envelope -> must fail at startup.
+	smallEv := DefaultConfig()
+	smallEv.Limits.EventBytes = 4096
+	if err := smallEv.Validate(); err == nil || !strings.Contains(err.Error(), "event_bytes") {
+		t.Fatalf("expected event_bytes minimum error, got %v", err)
+	}
+
 	// response_bytes too small relative to event_bytes -> must fail at startup.
 	bad := DefaultConfig()
 	bad.Limits.ResponseBytes = bad.Limits.EventBytes
